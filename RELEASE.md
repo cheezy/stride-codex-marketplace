@@ -68,15 +68,22 @@ so it must be updated to match the vendored `plugin.json` on every sync.
    root:
 
    ```bash
-   cd "$(git rev-parse --show-toplevel)"
-   git add -A
-   SECRET_RE='BEGIN [A-Z ]*PRIVATE KEY\|ghp_[A-Za-z0-9]\{20,\}\|github_pat_[A-Za-z0-9_]\{20,\}\|stride_dev_[A-Za-z0-9+/=]\{30,\}\|stride_prod_[A-Za-z0-9+/=]\{30,\}'
-   git --no-pager grep -n -G --cached "$SECRET_RE"
-   git --no-pager grep -n -G "$SECRET_RE" $(git rev-list --all)
+   CATALOG_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)"
+   if [ -n "$CATALOG_ROOT" ] && grep -q '"name": "stride-codex-marketplace"' "$CATALOG_ROOT/.agents/plugins/marketplace.json" 2>/dev/null; then
+     cd "$CATALOG_ROOT"
+     git add -A
+     SECRET_RE='BEGIN [A-Z ]*PRIVATE KEY\|ghp_[A-Za-z0-9]\{20,\}\|github_pat_[A-Za-z0-9_]\{20,\}\|stride_dev_[A-Za-z0-9+/=]\{30,\}\|stride_prod_[A-Za-z0-9+/=]\{30,\}'
+     git --no-pager grep -n -G --cached "$SECRET_RE"
+     git --no-pager grep -n -G "$SECRET_RE" $(git rev-list --all)
+   else
+     echo "REFUSED: not inside a stride-codex-marketplace checkout. Nothing was staged or scanned; cd into the catalog and run this block again."
+   fi
    ```
 
    **Expect literally zero output from both scans.** Any hit is a real finding — stop, do not
-   commit, and rotate the credential. There is no allow-list to consult and none to widen.
+   commit, and rotate the credential. There is no allow-list to consult and none to widen. A
+   `REFUSED:` line is output too: the block found no catalog to scan, so nothing has passed and
+   the commit below must not run.
 
    Only when both scans printed nothing, commit and push:
 
@@ -100,12 +107,24 @@ so it must be updated to match the vendored `plugin.json` on every sync.
 
    **Run from the root, and without `-I`.** `git grep` searches only the current directory and
    below, while `git add -A` stages the whole tree, so from a subdirectory both scans would come
-   back empty over files they never read; the `cd` removes that. And `-I` would skip every file
-   git treats as binary — including any plain-text file a vendored `.gitattributes` marks
-   `binary` or `-diff` — so a credential there would reach the commit with no output at all.
+   back empty over files they never read; the `cd` to the top level removes that. And `-I` would
+   skip every file git treats as binary — including any plain-text file a vendored
+   `.gitattributes` marks `binary` or `-diff` — so a credential there would reach the commit with
+   no output at all.
    Without it, a match in such a file is reported as `Binary file <path> matches`, which is a hit
    like any other. A compressed archive or non-UTF-8 text is opaque to both scans either way, so
    a vendored tree should not carry one.
+
+   **The block checks it is in this catalog before it does anything.** Run from inside another
+   git work tree, `git rev-parse --show-toplevel` names *that* repository, so an unguarded `cd`
+   would stage its files and scan a tree that is not the catalog, printing the same nothing a
+   pass prints. Where there is no work tree at all — inside `.git`, or outside any repository —
+   it prints nothing, and `cd ""` succeeds silently in bash, zsh and sh, so the block would run
+   wherever it was pasted. So the block stages and scans only when the top level holds
+   `.agents/plugins/marketplace.json` naming `stride-codex-marketplace`, and otherwise prints a
+   `REFUSED:` line and touches nothing. It skips rather than calling `exit`, which would close
+   the terminal the block was pasted into. `bash scripts/test-scan-guard.sh` re-runs every one
+   of these cases, in bash and zsh, in a throwaway clone it deletes afterwards.
 
    **Keep `-G`.** `SECRET_RE` is a basic regular expression — its `\|` and `\{30,\}` mean
    alternation and a repeat count only in that mode — and `git grep` otherwise takes its mode
@@ -198,12 +217,14 @@ so it must be updated to match the vendored `plugin.json` on every sync.
    from its first commit rather than from its first re-sync.
 
 6. Stage, secret-scan, commit, push, and publish the release exactly as in the
-   Sync steps above, running the same two scans from step 5 with `-G` and
-   `--no-pager` kept. Run `git add -A` first: the new plugin tree is entirely
-   untracked, so the history scan alone sees none of it, and only the staged-tree
-   scan (`git grep --cached`) reads it before the commit. Read step 5 there for
-   why the blocks are separate, why the scan runs from the root without `-I` and
-   with `-G` and `--no-pager`, and what an index hit costs against a history hit.
+   Sync steps above, running step 5's whole guarded block unchanged, with its
+   catalog check, `-G` and `--no-pager` kept. Its `git add -A` matters here: the
+   new plugin tree is entirely untracked, so the history scan alone sees none of
+   it, and only the staged-tree scan (`git grep --cached`) reads it before the
+   commit. Read step 5 there for why the blocks are separate, why the block
+   refuses to run outside this catalog, why the scan runs from the root without
+   `-I` and with `-G` and `--no-pager`, and what an index hit costs against a
+   history hit.
 
 ### Add-a-plugin checklist
 
