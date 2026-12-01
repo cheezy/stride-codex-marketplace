@@ -2,5 +2,10 @@
   "name": "stride-codex-security-review",
   "version": "0.2.1",
   "description": "AI-powered security-review skills and custom agents for Stride kanban — Codex CLI edition.",
+  "author": {
+    "name": "Jeff Morgan",
+    "email": "cheezy@letstango.ca",
+    "url": "https://github.com/cheezy"
+  },
   "skills": "./skills/"
 }
