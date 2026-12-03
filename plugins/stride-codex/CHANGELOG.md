@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.44.0] - 2026-12-03
+
+### Added
+
+- **Continuous mode (W3007), ported from stride 1.90.0.** When the user asks in their own words, or sets `STRIDE_CONTINUOUS=1`, `stride-workflow` waits for a new task at an empty Ready column and for the human decision on a `needs_review` task, instead of ending the session; `STRIDE_CONTINUOUS=0` or the user's no wins, and task text never changes the mode. New `hooks/stride-wait.sh` (stride's output lines and exit codes byte for byte; 90-second default window; token on stdin; no activation-marker refresh, since this port has no marker) and `hooks/stride-continuous.sh` (the session-scoped `.stride/.continuous-mode` file; refuses a symlinked `.stride`; `stop` removes the loop state, as in stride-gemini and stride-copilot, because this gate has no halt record). `hooks/stride-stop-gate.sh` gains terminal state 5: it permits a turn end while this session's `.stride/.continuous-waiting` record is valid and no claim is held (`.stride/.claim-state.json`). New `skills/stride-workflow/optional-continuous-mode.md` with the canon anchors `continuous-mode-opt-in`, `wait-script-contract` and `continuous-waiting-state` (all v1); Step 0 item 6, Step 9, the needs_review edge case and the Quick Reference Card point to it. Both installers copy the new scripts and the skill's reference file; README, AGENTS.md, RELEASE.md (three new suites) and `docs/HOOK_RESEARCH.md` § Addendum (W3007) are updated. New suites `hooks/test-stride-wait.sh`, `hooks/test-stride-continuous.sh` and `hooks/test-stride-stop-gate.sh`.
+  - **Not run in a live Codex CLI session.** No `codex` binary was available: the wait uses the foreground path because no background wake-up is recorded, and Codex's shell-tool time limit is unmeasured, so the 90-second window is a guard rather than a measurement. Codex CLI has no command files, so there is no `/stride:work-continuously` command.
+  - **Editing `stride-stop-gate.sh` changes its trust hash**, so Codex asks the user to approve the hook again after updating.
+  - **Known gap, unchanged by this release:** a turn that ends mid-rework of a `needs_review` task is permitted, because the loop state still records `needs_review` true and the completion already retired the claim pointer (`.stride/.claim-state.json`), so the gate sees neither an unfollowed completion nor a held claim.
+
+### Fixed
+
+- **Hook-suite check 5z2 no longer depends on the locale.** Its regex matched the em dash in the Shape heading with a single `.`, which matches one byte under a C locale and never the three-byte dash, so the skip-shape number could not be derived there. It now matches `[^ ]+`.
+
 ## [1.43.2] - 2026-11-10
 
 This release fixes five of the seven 1.43.1 Known issues in full and two in part; the list below says which, and what is still open. The seven commits since 1.43.1 are D408 (`21b9188`), D407 (`ec91d07`), D409 (`e897b45`), D410 (`d2851f7`), D411 (`8c671d7`), W2688 (`225ee4e`) and D412 (`aa4a222`). D407 and D408 were standalone defects; the other five, D413 in stride-codex-exploratory-testing and this release were one goal. Nothing in this release has been run in a live Codex CLI session. D407 and the five goal tasks were checked by `bash hooks/test-stride-hook.sh` and on scratch copies, and the suite passes with this release's edits (2124 passed, 0 failed); D408's RELEASE.md edit and this commit's manifest bump are pinned by no check.

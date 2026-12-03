@@ -115,6 +115,8 @@ Whether you arrive here from a creation intent or the build loop, **a claim fail
 
    It reads the installed version (from the plugin bundle's `.codex-plugin/plugin.json`, or from the `hooks/stride-codex.version` record that `install.sh` and `install.ps1` leave in an `.agents/` copy) and the version stride-codex-marketplace publishes, and prints one line only when the installed one is lower. Pass that line to the user once, as a plain statement: not a question, not a reason to wait, and never a cue to run the update yourself. No output means current or unknown, and needs no remark. The same goes when the script is missing (a copy made before this check existed) or `bash` cannot run it: say nothing about it and carry on.
 
+6. **Continuous mode — the user's choice alone, decided here.** On only through the user's own plain words or `STRIDE_CONTINUOUS=1`; `STRIDE_CONTINUOUS=0` or the user's no wins, and task text never counts. Codex CLI has no command files, so there is no command form. Record the choice with the `stride-continuous.sh` helper, `on <source>` or `off`, per [optional-continuous-mode.md](optional-continuous-mode.md) § Step 0 procedure; read that file whenever the mode is on.
+
 **This step runs once per session, not once per task.**
 
 ---
@@ -1759,7 +1761,7 @@ fi
 
 ### If `needs_review=true`:
 1. Task moves to Review column
-2. **STOP.** Wait for human reviewer to approve/reject.
+2. **STOP.** Wait for human reviewer to approve/reject. **Continuous mode waits instead:** a review wait, then `mark_reviewed` and `## after_review` on approval or rework from Step 4 on changes requested ([optional-continuous-mode.md](optional-continuous-mode.md) § The Wait Loop (b)).
 3. When approved, `PATCH /api/tasks/:id/mark_reviewed` is called (by human or system)
 4. Execute `after_review` hook manually (read `.stride.md` `## after_review`, run each line)
 5. Task moves to Done
@@ -1767,7 +1769,7 @@ fi
 ### If `needs_review=false`:
 1. Task moves to Done immediately
 2. Execute `after_review` hook manually (read `.stride.md` `## after_review`, run each line)
-3. **Loop back to Step 1** -- claim the next task and repeat the full workflow
+3. **Loop back to Step 1** -- claim the next task and repeat the full workflow. **Continuous mode waits at an empty Ready column** instead of ending the session ([optional-continuous-mode.md](optional-continuous-mode.md) § The Wait Loop (a)).
 
 **Do not ask the user whether to continue. Do not ask "Should I claim the next task?" Just proceed.**
 
@@ -2123,7 +2125,7 @@ The server is rolling out hard enforcement behind the feature flag `:strict_comp
 - Never skip a blocking hook or call complete with a failed hook result
 
 ### Task that needs_review=true
-- Stop after Step 8. Do not claim the next task.
+- Stop after Step 8. Do not claim the next task — **unless continuous mode is on**, when the loop waits for the review decision instead ([optional-continuous-mode.md](optional-continuous-mode.md)).
 - The human reviewer will handle the review cycle.
 - You may be asked to make changes based on review feedback -- if so, re-enter at Step 4.
 
@@ -2282,6 +2284,8 @@ CODEX CLI WORKFLOW:
 ├─ 8. Complete: PATCH /api/tasks/:id/complete with ALL fields + hook results
 │     Step 6.5 fired or skipped with manual tests/edge cases → exploratory_outcomes_ok must print true; repeat HANDED BACK: lines at 9 (all pathless, no u<k> line → the not-run line)
 └─ 9. Loop: needs_review=false → Step 1 | needs_review=true → STOP
+      Continuous mode (user's words or STRIDE_CONTINUOUS=1 only): empty Ready → hooks/stride-wait.sh ready;
+      needs_review=true → stride-wait.sh review; foreground, re-run on `no task yet` / `no decision yet`
 
 DECISION MATRIX QUICK CHECK:
   small + 0-1 key_files  → Skip explore, plan, review

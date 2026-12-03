@@ -93,6 +93,13 @@ try {
         $srcSkill = Join-Path $skillDir.FullName 'SKILL.md'
         Copy-Item -Path $srcSkill -Destination (Join-Path $destSkillDir 'SKILL.md') -Force
     }
+    # A skill's sibling reference files (W3007: stride-workflow's
+    # optional-continuous-mode.md), which SKILL.md links to by relative path.
+    $workflowSrc = Join-Path $skillSrcRoot 'stride-workflow'
+    $workflowDest = Join-Path (Join-Path $InstallDir 'skills') 'stride-workflow'
+    foreach ($refFile in @(Get-ChildItem -Path $workflowSrc -Filter '*.md' -File | Where-Object { $_.Name -ne 'SKILL.md' })) {
+        Copy-Item -Path $refFile.FullName -Destination (Join-Path $workflowDest $refFile.Name) -Force
+    }
 
     # Copy agents (each agent is a bare .md file, per Codex naming convention).
     $agentSrcRoot = Join-Path $cloneDir 'agents'
@@ -112,7 +119,8 @@ try {
     Write-Host "Installing hooks..."
     $hookSrcRoot = Join-Path $cloneDir 'hooks'
     $hookDest = Join-Path $InstallDir 'hooks'
-    foreach ($hookFile in @('stride-hook.sh', 'stride-stop-gate.sh', 'hooks.json', 'check-plugin-current.sh')) {
+    # stride-wait.sh and stride-continuous.sh are continuous mode's (W3007).
+    foreach ($hookFile in @('stride-hook.sh', 'stride-stop-gate.sh', 'hooks.json', 'check-plugin-current.sh', 'stride-wait.sh', 'stride-continuous.sh')) {
         Copy-Item -Path (Join-Path $hookSrcRoot $hookFile) -Destination (Join-Path $hookDest $hookFile) -Force
     }
 

@@ -23,6 +23,11 @@
 # see: with no completion recorded there is no loop state, and before W2181
 # that fell straight into a silent permit.
 #
+# One PERMIT is checked before both (W3007): terminal state 5, continuous mode
+# waiting for work. When .stride/.continuous-waiting and .stride/.continuous-mode
+# both belong to this session and no claim is held, the turn end is permitted
+# without an API call. See the state 5 block below.
+#
 # EVERYTHING else permits. Every failure — unreadable state, unreachable API,
 # unparseable body, unwritable counter — permits. The gate fails OPEN by
 # construction: it is a nudge that must never be able to trap a session.
@@ -299,6 +304,107 @@ reset_counter() {
 # refuses a symlinked .stride for the same reason.
 if [ -L "$PROJECT_DIR/.stride" ]; then
   permit ".stride is a symlink, so the loop state could not be read safely"
+fi
+
+# --- Terminal state 5: continuous mode is waiting for work (W3007) -------
+# Ported from stride's W3002 (by way of stride-gemini's W3006). In continuous
+# mode the workflow writes .stride/.continuous-waiting before each run of
+# hooks/stride-wait.sh (on Codex CLI the wait runs in the foreground —
+# skills/stride-workflow/optional-continuous-mode.md), so a turn that ends
+# between or during waits must not be answered with "claim the next task"
+# while the loop is legitimately waiting. This port has no terminal-state
+# records (stride's states 3 and 4; see DELIBERATELY OMITTED above), so state 5
+# is self-contained here. Same rules as stride: every rejection FALLS THROUGH
+# to the logic below, the gate never deletes either file (they may belong to
+# another session), and it never echoes their content — permit() writes only
+# a fixed sentence to stderr, and nothing here reaches stdout.
+#
+# The record must belong to THIS session, through the session-scoped mode file
+# hooks/stride-continuous.sh keeps:
+#   - .stride/.continuous-mode is present and its session_id is this session's
+#     (the Stop payload's `session_id`, else CODEX_SESSION_ID, else
+#     CLAUDE_SESSION_ID — the order stride-hook.sh uses). A missing, malformed
+#     or foreign mode file means continuous mode is off here.
+#   - the waiting record's session_id equals the mode file's.
+#   - `unknown` is a sentinel, never an identity: when the mode file carries it,
+#     the waiting record must also be at most 900 seconds old, so a crashed
+#     session's leftover cannot switch the gate off. Whether Codex CLI puts
+#     CODEX_SESSION_ID in the agent's shell is not measured (docs/
+#     HOOK_RESEARCH.md § Addendum (W3007)), so the writers may record
+#     `unknown` while the payload carries a real id; the `unknown` rule covers
+#     exactly that case.
+# Identifier-shaped values are tested with \A...\z, not ^...$: jq's $ also
+# matches before a trailing newline.
+# A claim this session still holds wins: a waiting record never permits a stop
+# while the loop-state file is absent and .stride/.claim-state.json (this
+# port's claim pointer, W2181) is present — the held-claim rule below then
+# decides, with its own API check. A waiting record that is ours but does not
+# parse or validate is reported as an unsanctioned stop — never a crash and
+# never a block — unless a claim is held, when the held-claim rule decides.
+CONTINUOUS_MODE_FILE="$PROJECT_DIR/.stride/.continuous-mode"
+CONTINUOUS_WAITING_FILE="$PROJECT_DIR/.stride/.continuous-waiting"
+if [ -f "$CONTINUOUS_WAITING_FILE" ] && [ -f "$CONTINUOUS_MODE_FILE" ]; then
+  _cw_current=$(printf '%s' "$INPUT" | jq -r 'try (if (.session_id | type) == "string" then .session_id else "" end) catch ""' 2>/dev/null || printf '')
+  [ -n "$_cw_current" ] || _cw_current="${CODEX_SESSION_ID:-}"
+  [ -n "$_cw_current" ] || _cw_current="${CLAUDE_SESSION_ID:-}"
+  _cw_mode_sid=$(jq -r 'try (if type == "object" and (.session_id | type) == "string"
+                               and (.session_id | test("\\A[A-Za-z0-9_-]+\\z")) then .session_id else "" end) catch ""' \
+    "$CONTINUOUS_MODE_FILE" 2>/dev/null || printf '')
+  _cw_mode_ours=no
+  if [ "$_cw_mode_sid" = "unknown" ]; then
+    _cw_mode_ours=yes
+  elif [ -n "$_cw_mode_sid" ] && [ "$_cw_mode_sid" = "$_cw_current" ]; then
+    _cw_mode_ours=yes
+  fi
+
+  if [ "$_cw_mode_ours" = "yes" ]; then
+    _cw_held=no
+    if [ ! -f "$LOOP_STATE_FILE" ] && [ -f "$CLAIM_STATE_FILE" ]; then
+      _cw_held=yes
+    fi
+    # One jq program validates the whole shape and prints the record's session
+    # id and epoch, or nothing at all. identifier is required for `review` and
+    # optional (absent or null) for `ready`; it is validated, never printed.
+    _cw_fields=$(jq -r 'try (
+        if type == "object"
+           and (.session_id | type) == "string" and (.session_id | test("\\A[A-Za-z0-9_-]+\\z"))
+           and (.mode == "ready" or .mode == "review")
+           and ((.recorded_at_epoch | type) == "number")
+           and (.recorded_at_epoch == (.recorded_at_epoch | floor))
+           and (.recorded_at_epoch >= 0) and (.recorded_at_epoch < 100000000000)
+           and (if .mode == "review"
+                then ((.identifier | type) == "string" and (.identifier | test("\\A[A-Za-z0-9_-]{1,64}\\z")))
+                else (.identifier == null
+                      or ((.identifier | type) == "string" and (.identifier | test("\\A[A-Za-z0-9_-]{1,64}\\z"))))
+                end)
+        then "\(.session_id) \(.recorded_at_epoch | floor | tostring)"
+        else "" end) catch ""' "$CONTINUOUS_WAITING_FILE" 2>/dev/null || printf '')
+    if [ -z "$_cw_fields" ]; then
+      if [ "$_cw_held" = "no" ]; then
+        reset_counter
+        permit "the continuous-waiting record could not be parsed — this stop is unsanctioned"
+      fi
+    else
+      _cw_sid=${_cw_fields% *}
+      _cw_epoch=${_cw_fields#* }
+      _cw_ok=no
+      if [ "$_cw_sid" = "$_cw_mode_sid" ]; then
+        if [ "$_cw_mode_sid" = "unknown" ]; then
+          _cw_now=$(date -u +%s 2>/dev/null || printf '0')
+          case "$_cw_now$_cw_epoch" in
+            *[!0-9]*) ;;
+            *) [ "$((_cw_now - _cw_epoch))" -le 900 ] && [ "$((_cw_now - _cw_epoch))" -ge 0 ] && _cw_ok=yes ;;
+          esac
+        else
+          _cw_ok=yes
+        fi
+      fi
+      if [ "$_cw_ok" = "yes" ] && [ "$_cw_held" = "no" ]; then
+        reset_counter
+        permit "terminal state 5 (continuous mode is waiting for work)"
+      fi
+    fi
+  fi
 fi
 
 # --- Which of the two block conditions is in play -----------------------

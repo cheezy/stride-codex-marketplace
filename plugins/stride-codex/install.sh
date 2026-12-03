@@ -61,6 +61,12 @@ for skill_dir in "$TMPDIR/stride-codex/skills"/*/; do
   mkdir -p "$INSTALL_DIR/skills/$skill_name"
   cp "$skill_dir/SKILL.md" "$INSTALL_DIR/skills/$skill_name/SKILL.md"
 done
+# A skill's sibling reference files (W3007: stride-workflow's
+# optional-continuous-mode.md), which SKILL.md links to by relative path.
+for ref_file in "$TMPDIR/stride-codex/skills/stride-workflow"/*.md; do
+  [ "$(basename "$ref_file")" = "SKILL.md" ] && continue
+  cp "$ref_file" "$INSTALL_DIR/skills/stride-workflow/$(basename "$ref_file")"
+done
 
 # Copy agents (each agent is a bare .md file, per Codex naming convention)
 agent_count=$(find "$TMPDIR/stride-codex/agents" -maxdepth 1 -name '*.md' | wc -l | tr -d ' ')
@@ -77,6 +83,11 @@ cp "$TMPDIR/stride-codex/hooks/stride-stop-gate.sh" "$INSTALL_DIR/hooks/stride-s
 cp "$TMPDIR/stride-codex/hooks/hooks.json" "$INSTALL_DIR/hooks/hooks.json"
 cp "$TMPDIR/stride-codex/hooks/check-plugin-current.sh" "$INSTALL_DIR/hooks/check-plugin-current.sh"
 chmod +x "$INSTALL_DIR/hooks/stride-hook.sh" "$INSTALL_DIR/hooks/stride-stop-gate.sh" "$INSTALL_DIR/hooks/check-plugin-current.sh"
+# Continuous mode (W3007): the wait script and the opt-in helper the
+# stride-workflow skill runs from <skill-dir>/../../hooks/.
+cp "$TMPDIR/stride-codex/hooks/stride-wait.sh" "$INSTALL_DIR/hooks/stride-wait.sh"
+cp "$TMPDIR/stride-codex/hooks/stride-continuous.sh" "$INSTALL_DIR/hooks/stride-continuous.sh"
+chmod +x "$INSTALL_DIR/hooks/stride-wait.sh" "$INSTALL_DIR/hooks/stride-continuous.sh"
 
 # Record the installed version (W2591). This copy carries no plugin.json, so
 # Step 0's check-plugin-current.sh reads hooks/stride-codex.version instead. A

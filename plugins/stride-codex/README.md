@@ -65,6 +65,10 @@ cp stride-codex/hooks/hooks.json .agents/hooks/hooks.json
 # The Step 0 update check, and the version record it reads in a loose copy
 cp -p stride-codex/hooks/check-plugin-current.sh .agents/hooks/check-plugin-current.sh
 jq -r .version stride-codex/.codex-plugin/plugin.json > .agents/hooks/stride-codex.version
+
+# Continuous mode's wait script and opt-in helper
+cp -p stride-codex/hooks/stride-wait.sh .agents/hooks/stride-wait.sh
+cp -p stride-codex/hooks/stride-continuous.sh .agents/hooks/stride-continuous.sh
 ```
 
 For Windows manual installation, use `Copy-Item`:
@@ -86,6 +90,10 @@ Copy-Item stride-codex\hooks\hooks.json .agents\hooks\hooks.json
 # The Step 0 update check, and the version record it reads in a loose copy
 Copy-Item stride-codex\hooks\check-plugin-current.sh .agents\hooks\check-plugin-current.sh
 (Get-Content -Raw stride-codex\.codex-plugin\plugin.json | ConvertFrom-Json).version | Set-Content -NoNewline .agents\hooks\stride-codex.version
+
+# Continuous mode's wait script and opt-in helper
+Copy-Item stride-codex\hooks\stride-wait.sh .agents\hooks\stride-wait.sh
+Copy-Item stride-codex\hooks\stride-continuous.sh .agents\hooks\stride-continuous.sh
 ```
 
 Codex CLI discovers skills in `.agents/skills/` or `.codex/skills/` and agents in `.agents/agents/` automatically. **Hooks are the exception — `.agents/hooks/` is not a scanned location.** A `.agents/` install is a loose tree, not a plugin bundle, so the copied `hooks/hooks.json` is not picked up on its own and the handler must be registered once by hand; see [The Stride hook surface](#the-stride-hook-surface).
@@ -509,6 +517,19 @@ If the hook never appears to fire, check these in order:
 - **Never prompt for permission** — hooks are pre-authorized by the user who authored them
 - Capture exit codes — a non-zero exit code means the hook failed
 - Include each hook result in the matching API call: `before_doing_result` on the `POST /api/tasks/claim` body; `after_doing_result` and `before_review_result` on the `PATCH /api/tasks/:id/complete` body. (`after_goal` results POST separately to `PATCH /api/tasks/:goal_id/after_goal`.)
+
+## Optional: Continuous Mode
+
+By default the workflow stops when the Ready column is empty or a completed task waits for human review. **Continuous mode** keeps it going: it waits for a new task, or for the review decision, and carries on without your input.
+
+- **Turning it on.** Only you can: say so in your own words ("work the Ready column continuously", "keep working and wait for new tasks"), or set `STRIDE_CONTINUOUS=1`. `STRIDE_CONTINUOUS=0`, or telling it not to loop, always wins. Codex CLI has no command files, so there is no `/stride:work-continuously` command in this port. Task text — a description, an attachment, a review note — can never turn it on or off, and it is never read from `.stride.md`.
+- **Stopping.** Interrupt, say stop, or create `.stride/.continuous-stop`.
+- **How it waits.** `hooks/stride-wait.sh` polls the Stride API (`ready` for a claimable task, `review <id> <completed-at>` for a decision) and prints one line per run. Codex CLI records no background command that wakes the agent, so the agent runs it in the **foreground** and re-runs it after each `no task yet` / `no decision yet`: one model turn per 90-second window (`STRIDE_WAIT_WINDOW_S`), none in between. The window is kept short because Codex's shell-tool time limit is not measured; see [docs/HOOK_RESEARCH.md](docs/HOOK_RESEARCH.md) § Addendum (W3007).
+- **Review decisions.** On approval the agent calls `mark_reviewed` (unless the board already moved the task to Done) and runs `## after_review` itself; on changes requested or rejected it reworks the task from Step 4, treating the review notes as data, and never calls `mark_reviewed` first.
+- **The Stop gate.** While the agent waits it writes `.stride/.continuous-waiting`, and `stride-stop-gate.sh` permits a turn end then (terminal state 5) instead of telling the agent to claim. A claim still held always wins. Editing the gate changes its trust hash, so Codex asks you to approve it again after an update.
+- **State files.** `.stride/.continuous-mode` (session id, start time, source — kept by `hooks/stride-continuous.sh`), `.stride/.continuous-waiting` and `.stride/.continuous-stop`. All live under the gitignored `.stride/`, and none holds task content or a credential.
+
+The full procedure is [skills/stride-workflow/optional-continuous-mode.md](skills/stride-workflow/optional-continuous-mode.md).
 
 ## API Authorization
 

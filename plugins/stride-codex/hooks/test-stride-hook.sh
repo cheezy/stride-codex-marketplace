@@ -528,8 +528,8 @@ b' "$G_CMD" "$G_OK")"
     "$(grep -cE '^cp .*/hooks/hooks\.json" "\$INSTALL_DIR/hooks/hooks\.json"$' "$PORT_ROOT/install.sh" || true)"
   assert_eq "1z2: install.sh creates the hooks directory" "1" \
     "$(grep -cE '^mkdir -p .*\$INSTALL_DIR/hooks"' "$PORT_ROOT/install.sh" || true)"
-  assert_eq "1z2: install.ps1 copies all four hook files" "1" \
-    "$(grep -cF "foreach (\$hookFile in @('stride-hook.sh', 'stride-stop-gate.sh', 'hooks.json', 'check-plugin-current.sh'))" "$PORT_ROOT/install.ps1" || true)"
+  assert_eq "1z2: install.ps1 copies all six hook files" "1" \
+    "$(grep -cF "foreach (\$hookFile in @('stride-hook.sh', 'stride-stop-gate.sh', 'hooks.json', 'check-plugin-current.sh', 'stride-wait.sh', 'stride-continuous.sh'))" "$PORT_ROOT/install.ps1" || true)"
   assert_eq "1z2: install.ps1 creates the hooks directory" "1" \
     "$(grep -cF "New-Item -ItemType Directory -Force -Path (Join-Path \$InstallDir 'hooks')" "$PORT_ROOT/install.ps1" || true)"
   assert_eq "1z2: the port gitignores .stride/" "1" \
@@ -2104,7 +2104,7 @@ if [ -f "$G5_REV" ] && [ -f "$G5_WF" ] && [ -f "$G5_CT" ]; then
   # This port assigns "self-reported skip" to a DIFFERENT Shape number than
   # stride does. Derive it from the file that defines it, so a cross-reference
   # imported from stride fails here instead of shipping as a false statement.
-  G5_SKIP_SHAPE=$(grep -oE '^### Shape [0-9]+ . self-reported skip' "$G5_CT" | grep -oE '[0-9]+' | head -1)
+  G5_SKIP_SHAPE=$(grep -oE '^### Shape [0-9]+ [^ ]+ self-reported skip' "$G5_CT" | grep -oE '[0-9]+' | head -1)
   assert_eq "5z2: the skip shape number is derivable from the contract" "yes" \
     "$([ -n "$G5_SKIP_SHAPE" ] && echo yes || echo no)"
   assert_eq "5z3: the workflow cites the shape number this port actually assigns" "yes" \
@@ -10117,8 +10117,9 @@ EOF_G40
 
   # --- 40a-40b: the every-fence sweep on the real files ---
   G40_REAL=$(g40_tally "$PORT_ROOT")
+  # W3007: CD 19 -> 21 for the two root lines in optional-continuous-mode.md (write and clear blocks).
   assert_eq "40a: Group 40: every stem-building block in stride-workflow uses the same 1-64 identifier and 1-20 digit caps (every fence of every plugin .md; one exempt, pinned line)" \
-    "CD 19 STEM 12 ID 11 EXEMPT 1 BAD 0" "$G40_REAL"
+    "CD 21 STEM 12 ID 11 EXEMPT 1 BAD 0" "$G40_REAL"
   assert_eq "40b: Group 40: every cd in a stride-workflow shell fence runs with CDPATH cleared (and every cd in every other plugin fence)" \
     "" "$(g40_sweep "$PORT_ROOT" | awk '$1 == "BAD" && ($2 == "cd" || $2 == "pushd")')"
 
@@ -10637,6 +10638,74 @@ $G42_LAST"
 else
   echo "  SKIP: Test Group 42 (the changelog is missing)"
 fi
+
+# ============================================================
+# Test Group 43: W3007 -- continuous mode is ported, wired and documented
+# ============================================================
+# Pins the parts no new suite owns: the SKILL.md entry points, the canon
+# anchors, the installers, the gate's state-5 line, and that the three new
+# suites run green. Each pin has a break-it on a scratch copy.
+echo ""
+echo "=== Test Group 43: continuous mode is ported, wired and documented (W3007) ==="
+G43_WF="$PORT_ROOT/skills/stride-workflow/SKILL.md"
+G43_CM="$PORT_ROOT/skills/stride-workflow/optional-continuous-mode.md"
+G43_X="$TMPDIR_TEST/g43"; mkdir -p "$G43_X"
+# g43_wiring <skill.md> <continuous.md>: one word per pin, yes/no
+g43_wiring() {
+  local a b c d e
+  a=$(grep -cF '6. **Continuous mode — the user'"'"'s choice alone, decided here.**' "$1")
+  b=$(grep -cF '**Continuous mode waits instead:**' "$1")
+  c=$(grep -cF '**Continuous mode waits at an empty Ready column**' "$1")
+  d=$(for id in continuous-mode-opt-in wait-script-contract continuous-waiting-state; do grep -cF "<!-- canon:$id v1 -->" "$2"; done | tr '\n' ' ')
+  e=$(grep -cE '<!-- canon:(continuous-mode-opt-in|wait-script-contract|continuous-waiting-state) ' "$1")
+  printf '%s %s %s %s%s' "$a" "$b" "$c" "$d" "$e"
+}
+if [ -f "$G43_WF" ] && [ -f "$G43_CM" ]; then
+  assert_eq "43a: Step 0 item 6, both Step 9 lines, each canon anchor once in the reference file and none in SKILL.md" \
+    "1 1 1 1 1 1 0" "$(g43_wiring "$G43_WF" "$G43_CM")"
+  cp "$G43_WF" "$G43_X/wf.md"; cp "$G43_CM" "$G43_X/cm.md"
+  sed -i.bak 's/<!-- canon:wait-script-contract v1 -->//' "$G43_X/cm.md"
+  assert_eq "43n1: break-it -- a dropped canon anchor fails 43a" "1 1 1 1 0 1 0" "$(g43_wiring "$G43_X/wf.md" "$G43_X/cm.md")"
+  cp "$G43_CM" "$G43_X/cm.md"; sed -i.bak 's/\*\*Continuous mode waits instead:\*\*/Continuous mode waits instead:/' "$G43_X/wf.md"
+  assert_eq "43n2: break-it -- a lost Step 9 review-wait line fails 43a" "1 0 1 1 1 1 0" "$(g43_wiring "$G43_X/wf.md" "$G43_X/cm.md")"
+  assert_eq "43b: the reference file names the 90 s foreground window and the Codex session chain, and no Gemini text" \
+    "yes yes 0" \
+    "$(grep -qF '90' "$G43_CM" && grep -qF 'foreground' "$G43_CM" && echo yes || echo no) $(grep -qF 'CODEX_SESSION_ID:-${CLAUDE_SESSION_ID' "$G43_CM" && echo yes || echo no) $(cat "$G43_CM" "$PORT_ROOT/hooks/stride-wait.sh" "$PORT_ROOT/hooks/stride-continuous.sh" | grep -ciE 'gemini_|gemini cli' || true)"
+else
+  echo "  SKIP: 43a-43b (workflow files missing)"
+fi
+# g43_scripts <hooks dir>: wait default, executables, state-5 permit
+g43_scripts() {
+  printf '%s %s %s' \
+    "$(grep -cF 'knob "${STRIDE_WAIT_WINDOW_S:-}" 90;' "$1/stride-wait.sh")" \
+    "$([ -x "$1/stride-wait.sh" ] && [ -x "$1/stride-continuous.sh" ] && echo exec || echo noexec)" \
+    "$(grep -cF 'permit "terminal state 5 (continuous mode is waiting for work)"' "$1/stride-stop-gate.sh")"
+}
+assert_eq "43c: the wait window defaults to 90 s, both scripts are executable, the gate permits state 5" \
+  "1 exec 1" "$(g43_scripts "$PORT_ROOT/hooks")"
+mkdir -p "$G43_X/hooks"; cp -p "$PORT_ROOT/hooks/stride-wait.sh" "$PORT_ROOT/hooks/stride-continuous.sh" "$PORT_ROOT/hooks/stride-stop-gate.sh" "$G43_X/hooks/"
+sed -i.bak 's/knob "${STRIDE_WAIT_WINDOW_S:-}" 90;/knob "${STRIDE_WAIT_WINDOW_S:-}" 600;/' "$G43_X/hooks/stride-wait.sh"; chmod -x "$G43_X/hooks/stride-continuous.sh"
+assert_eq "43n3: break-it -- a window past the host timeout and a non-executable helper fail 43c" \
+  "0 noexec 1" "$(g43_scripts "$G43_X/hooks")"
+# g43_install <install.sh> <install.ps1>: copies in each installer
+g43_install() {
+  printf '%s %s %s' \
+    "$(grep -cE '^cp .*/hooks/stride-(wait|continuous)\.sh' "$1")" \
+    "$(grep -cF "'stride-wait.sh', 'stride-continuous.sh'" "$2")" \
+    "$(grep -c 'stride-workflow/\*\.md\|stride-workflow.*\*\.md' "$1" | awk '{print ($1>0)?"refs":"norefs"}')"
+}
+assert_eq "43d: both installers copy the two scripts and install.sh copies the reference files" \
+  "2 1 refs" "$(g43_install "$PORT_ROOT/install.sh" "$PORT_ROOT/install.ps1")"
+cp "$PORT_ROOT/install.sh" "$G43_X/install.sh"; cp "$PORT_ROOT/install.ps1" "$G43_X/install.ps1"
+sed -i.bak '/hooks\/stride-wait\.sh" "\$INSTALL_DIR\/hooks\/stride-wait\.sh"$/d' "$G43_X/install.sh"
+assert_eq "43n4: break-it -- an installer missing stride-wait.sh fails 43d" \
+  "1 1 refs" "$(g43_install "$G43_X/install.sh" "$G43_X/install.ps1")"
+# 43e: the three new suites run green here, so a red one cannot ship behind this suite
+G43_SUITES=""
+for s in test-stride-wait.sh test-stride-continuous.sh test-stride-stop-gate.sh; do
+  if bash "$SCRIPT_DIR/$s" > "$G43_X/$s.log" 2>&1; then G43_SUITES="$G43_SUITES ok"; else G43_SUITES="$G43_SUITES FAIL:$s"; fi
+done
+assert_eq "43e: the wait, continuous and stop-gate suites pass" " ok ok ok" "$G43_SUITES"
 
 echo ""
 echo "============================================================"
