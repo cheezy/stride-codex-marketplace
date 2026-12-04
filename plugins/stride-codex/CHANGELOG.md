@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.45.0] - 2026-12-03
+
+### Changed
+
+- **The wait script long-polls when the server supports it** (W3018, a port of stride W3011). In `ready` mode `hooks/stride-wait.sh` now requests `GET /api/tasks/next?response_view=slim&wait=N`, where `N` is the new `STRIDE_WAIT_LONG_POLL_S` setting (default 50, 0 turns it off, above 50 is a usage error because the server answers it with a 422), clamped to the seconds left in the window. The request timeout becomes `N` plus `STRIDE_WAIT_MAX_TIME_S`, so a held request is not cut off. When a "nothing yet" answer carries `x-stride-wait: 1` and the server held the request for at least half of `N`, the next poll goes out at once instead of after the 60 s interval; an older server sends no header and the interval applies as before, and an instant answer keeps the interval even with the header, so the loop cannot spin; with no hold requested (`review` mode, or the setting at 0) the header never skips the interval. 429, 5xx and transport errors back off as before, and `review` mode is unchanged. The script reads the header with `curl -D` into its own temp directory, with the token still on stdin. The wait suite gains the long-poll cases, and the README documents the setting.
+
 ## [1.44.0] - 2026-12-03
 
 ### Added

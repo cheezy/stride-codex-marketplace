@@ -36,7 +36,7 @@ codex plugin uninstall stride-codex    # Remove a plugin
 
 | Plugin | Version | Description |
 | --- | --- | --- |
-| [stride-codex](plugins/stride-codex) | 1.44.0 | Task lifecycle skills and custom agents for Stride kanban — Codex CLI edition. |
+| [stride-codex](plugins/stride-codex) | 1.45.0 | Task lifecycle skills and custom agents for Stride kanban — Codex CLI edition. |
 | [stride-codex-exploratory-testing](plugins/stride-codex-exploratory-testing) | 0.4.3 | Exploratory-testing skills and custom agents for Stride kanban — Codex CLI edition. |
 | [stride-codex-security-review](plugins/stride-codex-security-review) | 0.2.1 | AI-powered security-review skills and custom agents for Stride kanban — Codex CLI edition. |
 | [stride-codex-ideation](plugins/stride-codex-ideation) | 0.4.0 | Ideation skills and custom agents for Stride kanban — Codex CLI edition. |
@@ -55,7 +55,9 @@ downloads a claimed task's attachments into `.stride/attachments/<IDENTIFIER>/`,
 and the explorer and reviewer read them as untrusted data; image viewing has not
 been verified on any Codex CLI version. Since 1.44.0 it has an opt-in continuous
 mode (`STRIDE_CONTINUOUS=1`, or ask for it) that waits for new Ready tasks and
-for review decisions instead of ending the session. Install it with:
+for review decisions instead of ending the session. Since 1.45.0 that wait
+long-polls the Ready queue when the server supports it
+(`STRIDE_WAIT_LONG_POLL_S`, default 50 seconds, 0 turns it off). Install it with:
 
 ```bash
 codex plugin install stride-codex
