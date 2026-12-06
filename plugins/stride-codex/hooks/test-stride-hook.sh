@@ -10707,6 +10707,181 @@ for s in test-stride-wait.sh test-stride-continuous.sh test-stride-stop-gate.sh;
 done
 assert_eq "43e: the wait, continuous and stop-gate suites pass" " ok ok ok" "$G43_SUITES"
 
+
+# ---------------------------------------------------------------------------
+# Test Group 44: W2996 -- a task that needs no review sends no diff, and the
+# snapshot is removed after a successful upload (a port of stride W2993).
+# This port has no env cache and its hook captures nothing, so the gate lives
+# in the documented agent blocks and reads needs_review from the claim
+# response the hook saved, .stride/.task-<stem>.json. Runs the API Request
+# Format block, the minimal capture command and the Wrapped-Body PUT block
+# with curl and the capture function stubbed; each behaviour_test_matrix row
+# is named in its assertion.
+# What this does NOT prove: that a live Codex CLI agent runs the blocks
+# unedited, or the server's own discard rule (no Codex CLI or server here).
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== Test Group 44: no diff for a no-review task; snapshot removed after a successful upload (W2996) ==="
+
+G44_CT="$PORT_ROOT/skills/stride-completing-tasks/SKILL.md"
+if [ -f "$G44_CT" ] && command -v jq >/dev/null 2>&1; then
+  G44_X="$TMPDIR_TEST/g44 dir"
+  rm -rf "$G44_X"; mkdir -p "$G44_X/proj/.stride"
+  G44_D="$G44_X/proj"; : > "$G44_D/.stride.md"
+  G44_CFF="$G44_D/.stride-changed-files.json"
+  G44_TF="$G44_D/.stride/.task-D9.json"
+  G44_CAPS="$G44_X/capture.sh"
+  printf '%s\n' 'capture_changed_files() { printf "%s\n" "[\"cap.ex\"]"; }' > "$G44_CAPS"
+  printf '%s\n' '{"completion_notes":"x","completion_summary":"y"}' > "$G44_D/.stride/.outcomes-D9.json"
+  G44_OK='{"data":{"id":9,"identifier":"D9","needs_review":false}}'
+  G44_BLK=$(g34_fence "$G44_CT" '## API Request Format')
+  G44_BLK=${G44_BLK/"OC_IDENT='<identifier>'"/"OC_IDENT='D9'"}
+  G44_BLK=${G44_BLK/"OC_ID='<numeric id>'"/"OC_ID='9'"}
+  G44_CAP=$(g34_fence "$G44_CT" 'A minimal Codex-friendly `## after_doing` looks like:' | awk "/^bash -c '/{f=1} f; f && /true'\$/{exit}")
+  # The PUT block from its capture command on: the lines above it are the
+  # project's own mix commands.
+  G44_PUT=$(g34_fence "$G44_CT" '**Copy-pasteable `## after_doing` block.**' | awk "/^bash -c '/{f=1} f")
+  # g44_task <needs_review JSON or ABSENT> [id] [identifier]: the claim's task file
+  g44_task() {
+    if [ "$1" = ABSENT ]; then printf '{"id":%s,"identifier":"%s"}\n' "${2:-9}" "${3:-D9}" > "$G44_TF"
+    else printf '{"id":%s,"identifier":"%s","needs_review":%s}\n' "${2:-9}" "${3:-D9}" "$1" > "$G44_TF"; fi
+  }
+  g44_snap() { printf '%s\n' '["a.ex"]' > "$G44_CFF"; }
+  g44_has() { [ -e "$G44_CFF" ] && echo kept || echo gone; }
+  # g44_api <block> <response>: the completion block, curl stubbed to write its
+  # -d body to BODY and answer <response>; prints the body's changed_files
+  g44_api() {
+    rm -f "$G44_D/BODY" "$G44_D/.stride/.last-api-response.json"
+    ( cd "$G44_D" && env -u CODEX_PROJECT_DIR -u CLAUDE_PROJECT_DIR -u CDPATH \
+        G44_D="$G44_D" G44_R="$2" STRIDE_API_URL='http://stub.invalid' STRIDE_API_TOKEN='stub' TASK_ID=9 bash -c '
+      curl() { while [ $# -gt 0 ]; do [ "$1" = -d ] && printf "%s" "$2" > "$G44_D/BODY"; shift; done; printf "%s\n" "$G44_R"; }
+      '"$1" >/dev/null 2>&1 )
+    jq -c '.changed_files' "$G44_D/BODY" 2>/dev/null || echo nobody
+  }
+  # g44_after <block> <http code> [VAR=value...]: an after_doing block with the
+  # capture stubbed and curl answering <http code>; prints PUT or noPUT
+  g44_after() {
+    local b="$1" code="$2"; shift 2
+    rm -f "$G44_D/PUT"
+    ( cd "$G44_D" && env -u CODEX_PROJECT_DIR -u CLAUDE_PROJECT_DIR -u CDPATH \
+        "$@" G44_D="$G44_D" G44_CODE="$code" CAPTURE_SCRIPT="$G44_CAPS" \
+        STRIDE_API_URL='http://stub.invalid' STRIDE_API_TOKEN='stub' bash -c '
+      curl() { : > "$G44_D/PUT"; printf "%s" "$G44_CODE"; [ "$G44_CODE" != 000 ]; }
+      export -f curl
+      '"$b" >/dev/null 2>&1 )
+    [ -e "$G44_D/PUT" ] && echo PUT || echo noPUT
+  }
+
+  # 44a: needs_review false, 0 and a quoted mixed-case false send no diff and
+  # remove the snapshot
+  for v in 'false' '0' '" '"'"'False'"'"' "'; do
+    g44_task "$v"; g44_snap
+    assert_eq "44a ($v): Group 44: No upload for no-review tasks -- the completion sends changed_files [] and the snapshot is gone" \
+      "[]|gone" "$(g44_api "$G44_BLK" "$G44_OK")|$(g44_has)"
+  done
+  # 44b: true and absent send the snapshot unchanged; the completion is not an
+  # upload the server keeps (D36), so the block leaves the file to the next capture
+  for v in 'true' 'ABSENT'; do
+    g44_task "$v"; g44_snap
+    assert_eq "44b ($v): Group 44: Upload unchanged for review tasks and absent flags -- the snapshot is sent as captured" \
+      '["a.ex"]|kept' "$(g44_api "$G44_BLK" "$G44_OK")|$(g44_has)"
+  done
+  rm -f "$G44_TF"; g44_snap
+  assert_eq "44b (no task file): Group 44: Absent flag treated as upload -- with no claim task file the snapshot is sent" \
+    '["a.ex"]' "$(g44_api "$G44_BLK" "$G44_OK")"
+  # 44c: a false flag for another task, and a blank or quote in the middle, upload
+  for c in 'other|false|8|D8' 'middle|"fal se"|9|D9' 'quote|"fal'"'"'se"|9|D9'; do
+    IFS='|' read -r g44_n g44_v g44_i g44_s <<< "$c"
+    g44_task "$g44_v" "$g44_i" "$g44_s"; g44_snap
+    assert_eq "44c ($g44_n): Group 44: a false flag in another task's file, or one that is not false once its ends are stripped, still uploads" \
+      '["a.ex"]' "$(g44_api "$G44_BLK" "$G44_OK")"
+  done
+  # 44d: Cross-port parity check against the stride plugin's behaviour -- one
+  # input table through stride's task_skips_diff_upload and through this
+  # port's completion gate must give the same skip/upload answer per row.
+  # Needs the stride checkout beside this one (the outer kanban layout).
+  G44_REF="$PORT_ROOT/../stride/hooks/stride-hook.sh"
+  G44_FN=$(awk '/^task_skips_diff_upload\(\) \{/{f=1} f{print} f && /^\}/{exit}' "$G44_REF" 2>/dev/null)
+  if [ -n "$G44_FN" ]; then
+    G44_P_REF=''; G44_P_PORT=''
+    # rows: name|TASK_NEEDS_REVIEW value|cache/file owner id; the completing task is 9
+    while IFS='|' read -r g44_n g44_v g44_o; do
+      if TASK_NEEDS_REVIEW="$g44_v" TASK_ID="$g44_o" bash -c "$G44_FN"'
+        task_skips_diff_upload 9'; then G44_P_REF="$G44_P_REF $g44_n:skip"; else G44_P_REF="$G44_P_REF $g44_n:upload"; fi
+      if [ -z "$g44_v" ]; then g44_task ABSENT "$g44_o" "D$g44_o"
+      else g44_task "$(jq -cn --arg v "$g44_v" '$v')" "$g44_o" "D$g44_o"; fi
+      g44_snap
+      if [ "$(g44_api "$G44_BLK" "$G44_OK")" = '[]' ]; then G44_P_PORT="$G44_P_PORT $g44_n:skip"; else G44_P_PORT="$G44_P_PORT $g44_n:upload"; fi
+    done <<'G44ROWS'
+false|false|9
+FALSE|FALSE|9
+quoted| 'False' |9
+zero|0|9
+true|true|9
+absent||9
+other|false|8
+blank|fal se|9
+quote|fal'se|9
+G44ROWS
+    assert_eq "44d: Group 44: Cross-port parity check against the stride plugin's behaviour -- stride's task_skips_diff_upload and this port's gate agree on every row" \
+      "$G44_P_REF" "$G44_P_PORT"
+    assert_eq "44d2: Group 44: the parity table is not vacuous -- stride skips exactly the four false/0 rows" \
+      " false:skip FALSE:skip quoted:skip zero:skip true:upload absent:upload other:upload blank:upload quote:upload" "$G44_P_REF"
+  else
+    echo "  SKIP: 44d needs the stride checkout at $G44_REF (cross-port parity is then a manual check)"
+  fi
+
+  # 44e: the capture command writes nothing for a no-review task and removes a
+  # stale snapshot; true, absent and another task's false still capture
+  for c in 'false|gone' 'true|kept' 'ABSENT|kept'; do
+    g44_task "${c%%|*}"; g44_snap
+    g44_after "$G44_CAP" 200 TASK_ID=9 TASK_IDENTIFIER=D9 >/dev/null
+    assert_eq "44e (${c%%|*}): Group 44: the documented capture command skips a no-review task and captures otherwise" \
+      "${c#*|}" "$(g44_has)"
+  done
+  g44_task false 8 D8; rm -f "$G44_CFF"
+  g44_after "$G44_CAP" 200 TASK_ID=9 TASK_IDENTIFIER=D9 >/dev/null
+  assert_eq "44e (other task): Group 44: a false flag whose file names another task does not stop the capture" \
+    '["cap.ex"]' "$(jq -c . "$G44_CFF" 2>/dev/null)"
+
+  # 44f: the Wrapped-Body PUT block -- no PUT and no file for a no-review task;
+  # PUT then delete after a 2xx; keep after a non-2xx or 000
+  g44_task false; g44_snap
+  assert_eq "44f (false): Group 44: No upload for no-review tasks -- the PUT block makes no PUT and leaves no snapshot" \
+    "noPUT|gone" "$(g44_after "$G44_PUT" 200 TASK_ID=9 TASK_IDENTIFIER=D9)|$(g44_has)"
+  for c in '200|gone' '500|kept' '000|kept'; do
+    g44_task true
+    assert_eq "44f (${c%%|*}): Group 44: Failed upload keeps the snapshot -- deleted after a 2xx PUT, kept after a non-2xx or a transport failure" \
+      "PUT|${c#*|}" "$(g44_after "$G44_PUT" "${c%%|*}" TASK_ID=9 TASK_IDENTIFIER=D9)|$(g44_has)"
+  done
+  g44_task ABSENT
+  assert_eq "44f (absent): Group 44: Absent flag still uploads -- the PUT block sends when the flag is absent" \
+    "PUT" "$(g44_after "$G44_PUT" 200 TASK_ID=9 TASK_IDENTIFIER=D9)"
+
+  # 44n: break-it -- with the completion gate's regex made unmatchable, 44a's
+  # case uploads; with its ownership check dropped, 44c's other-task case skips
+  G44_M=${G44_BLK/'(false|0)'/'(never)'}
+  g44_task false; g44_snap
+  assert_eq "44n1: Group 44: break-it -- an unmatchable gate makes the no-review completion send the snapshot" \
+    '["a.ex"]' "$( [ "$G44_M" = "$G44_BLK" ] && echo MISSING || g44_api "$G44_M" "$G44_OK")"
+  G44_P1='[ "${TF_OWNER#*|}" = "$OC_ID" ]'
+  G44_P2='[ "${TF_OWNER%%|*}" = "$OC_IDENT" ]'
+  G44_P3='TF="$ROOT/.stride/.task-$OC_STEM.json"'
+  G44_P4='TF="$ROOT/.stride/.task-D8.json"'
+  G44_M=${G44_BLK/"$G44_P1"/true}
+  G44_M=${G44_M/"$G44_P2"/true}
+  G44_M=${G44_M/"$G44_P3"/"$G44_P4"}
+  rm -f "$G44_TF"; printf '%s\n' '{"id":8,"identifier":"D8","needs_review":false}' > "$G44_D/.stride/.task-D8.json"; g44_snap
+  assert_eq "44n2: Group 44: break-it -- without the ownership match another task's false flag silences this task's upload" \
+    '[]' "$( [ "$G44_M" = "$G44_BLK" ] && echo MISSING || g44_api "$G44_M" "$G44_OK")"
+  rm -f "$G44_D/.stride/.task-D8.json"
+
+  # 44g: the CHANGELOG records the port under Unreleased
+  assert_eq "44g: Group 44: the CHANGELOG between [Unreleased] and [1.45.0] names W2996 and stride W2993" \
+    "1" "$(awk '/^## \[Unreleased\]/{f=1; next} f && /^## \[1\.45\.0\]/{exit} f' "$PORT_ROOT/CHANGELOG.md" | grep -c 'W2996.*W2993')"
+else
+  echo "  SKIP: Group 44 needs jq and skills/stride-completing-tasks/SKILL.md"
+fi
 echo ""
 echo "============================================================"
 echo "  Passed: $PASS"

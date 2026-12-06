@@ -324,6 +324,17 @@ fi
 OC="$ROOT/.stride/.outcomes-$OC_STEM.json"
 CF="$ROOT/.stride-changed-files.json"
 CF_JSON='[]'
+# W2996: a task that needs no review sends no diff. needs_review is read only
+# from the claim response the hook saved, and counts only when that file names
+# this task; absent, or anything but false or 0 once its ends are stripped, sends.
+TF="$ROOT/.stride/.task-$OC_STEM.json"
+TF_OWNER=''
+[ -n "$ROOT" ] && [ -n "$OC_STEM" ] && [ -f "$TF" ] && [ ! -L "$TF" ] \
+   && TF_OWNER=$(jq -r 'if type == "object" and (.needs_review | tostring | test("^[[:space:]\u0027]*(false|0)[[:space:]\u0027]*$"; "i")) then "\(.identifier)|\(.id)" else empty end' "$TF" 2>/dev/null)
+if [ -n "$TF_OWNER" ] && { [ -z "$OC_IDENT" ] || [ "${TF_OWNER%%|*}" = "$OC_IDENT" ]; } \
+   && { [ -z "$OC_ID" ] || [ "${TF_OWNER#*|}" = "$OC_ID" ]; }; then
+  rm -f "$CF"
+fi
 if [ -z "$ROOT" ] || [ -z "$OC_STEM" ] || [ ! -d "$ROOT/.stride" ] || [ -L "$ROOT/.stride" ] \
    || [ ! -f "$OC" ] || [ -L "$OC" ] \
    || ! jq -se 'length == 1 and (.[0] | type) == "object" and (.[0].completion_notes | type) == "string" and (.[0].completion_summary | type) == "string"' "$OC" >/dev/null 2>&1; then
@@ -352,6 +363,8 @@ fi
 ```
 
 Write this task's identifier and numeric id into the block's first two lines, inside the single quotes, only when each is already a plain token, exactly as in Step 8's block. The block changes into that root in a subshell before the curl, so the changed-files read and the `| tee` capture land there too when it runs from a subdirectory, and your shell's own directory is left as it was; a refusal prints one line and exits non-zero. **The root is made absolute before anything is read from it (D411)** — `CDPATH= cd -- "$ROOT" && pwd -P` — so a relative `CODEX_PROJECT_DIR` or `CLAUDE_PROJECT_DIR` names the same directory before and after the `cd`, and the changed-files read and the `| tee` use that root, never `${CLAUDE_PROJECT_DIR:-.}`, so they follow the `cd` even when the two variables differ. **The changed-files snapshot is checked before it is sent (D411):** a missing `.stride-changed-files.json` still sends `changed_files: []`, but a snapshot that is a symlink, or is present and is not exactly one JSON array — an object, an empty file, a truncated write, two documents — stops the block with one line, `changed-files snapshot is a symlink or not one JSON array: not submitting …`, and no curl, where it used to make `jq` fail mid-command and send an empty body, or send the wrong shape. Re-run the capture, or delete the file to send `[]`. `agent_name`, `complexity` and `files` stay on `--arg` because you choose them, not the application; never move a free-text field back onto one, or into the jq filter.
+
+**A task that needs no review sends no diff (W2996, a port of stride W2993).** Before it reads the snapshot, the block reads `needs_review` from `.stride/.task-<stem>.json`, the claim response this port's hook saved for the task, and only when that file is a regular file whose `identifier` and `id` match the block's two placeholder lines. When the value, with blanks and single quotes stripped from its ends only and case ignored, is `false` or `0`, the block removes `.stride-changed-files.json` and sends `changed_files: []`. An absent task file, an absent or empty flag, or a file that names another task means send, exactly as before: an older server never sends the flag, and the server's own discard rule decides. The flag is never read from task text, and not from a `TASK_NEEDS_REVIEW` variable either, because exported variables do not survive Codex's separate shell turns (the reason `.stride/task-base-ref` exists). The snapshot is deleted after a successful upload, and the upload is the Wrapped-Body `PUT` below: the server no longer persists an inline `changed_files` sent on `/complete` (D36), so this block deletes nothing after the call, and a snapshot the completion sent stays until the next capture replaces or removes it.
 
 **After Step 6.5, send the strings you checked.** The file above is the same file `stride-workflow` Step 8 checks — one file, one stem, one cleanup line — so there is nothing to reconcile and nothing to swap: write it once, with your file-editing tool, before Step 8's block runs, and make the call above only after `exploratory_outcomes_ok` printed `true`, so the notes and summary sent are byte for byte the ones the check read. The checker reads only `completion_notes` and `completion_summary`, so the other keys in the same file change no verdict. If you fix a line after a `false`, fix it in that file, never in a second copy. A missing or malformed file fails closed: the guard refuses to send.
 
@@ -446,7 +459,7 @@ match the `--arg` / `--argjson` / `--slurpfile` substitutions above):
 
 **Critical:** `after_doing_result`, `before_review_result`, `explorer_result`, `reviewer_result`, and `workflow_steps` are all REQUIRED. The API will reject requests without them.
 
-**Optional:** Include `changed_files` whenever `.stride-changed-files.json` exists in the project root — read it INLINE inside the same shell invocation as the completion curl (see the bash example above and the [Per-File Diff Capture (Manual)](#per-file-diff-capture-manual) section below). The block sends an empty array when the snapshot is absent, and refuses to send, on one line, when it is present but not exactly one JSON array (D411); emitting `changed_files: []` is a valid completion. The encoding rules (500-line truncation marker, binary placeholder, `{path, diff}` shape) live in `docs/diff-contract.md` and should not be duplicated into the example.
+**Optional:** Include `changed_files` whenever `.stride-changed-files.json` exists in the project root — read it INLINE inside the same shell invocation as the completion curl (see the bash example above and the [Per-File Diff Capture (Manual)](#per-file-diff-capture-manual) section below). The block sends an empty array when the snapshot is absent, and refuses to send, on one line, when it is present but not exactly one JSON array (D411); emitting `changed_files: []` is a valid completion. For a task whose claim says `needs_review` is `false` the block sends `[]` and removes the snapshot (W2996). The encoding rules (500-line truncation marker, binary placeholder, `{path, diff}` shape) live in `docs/diff-contract.md` and should not be duplicated into the example.
 
 ## Per-File Diff Capture (Manual)
 
@@ -499,8 +512,12 @@ mix credo --strict
 # written to a temporary file and renamed only on success, and a failed capture
 # removes the old snapshot, so it leaves no file -- never an empty, partial or
 # previous task's one -- and the completion then sends changed_files: [].
+# (W2996) A task whose claim file (the .stride/.task-*.json whose id is
+# TASK_ID) says needs_review false or 0 captures nothing and removes a stale
+# snapshot; an absent flag or file, or an unset TASK_ID, captures as before.
 bash -c 'ROOT="${CODEX_PROJECT_DIR:-${CLAUDE_PROJECT_DIR:-}}"; if [ -z "$ROOT" ]; then d=$PWD; while [ "$d" != "/" ]; do [ -f "$d/.stride.md" ] && { ROOT=$d; break; }; d=$(dirname "$d"); done; fi; \
   [ -n "$ROOT" ] && ROOT="$(CDPATH= cd -- "$ROOT" 2>/dev/null && pwd -P)"; [ -n "$ROOT" ] || exit 0; \
+  if [ -n "${TASK_ID:-}" ]; then for TF in "$ROOT"/.stride/.task-*.json; do [ -f "$TF" ] && [ ! -L "$TF" ] && jq -e --arg n "$TASK_ID" "type == \"object\" and (.id | tostring) == \$n and (.needs_review | tostring | test(\"^[[:space:]\u0027]*(false|0)[[:space:]\u0027]*\$\"; \"i\"))" "$TF" > /dev/null 2>&1 && { rm -f "$ROOT/.stride-changed-files.json"; exit 0; }; done; fi; \
   if source "${CAPTURE_SCRIPT:-$HOME/.stride-scripts/capture-changed-files.sh}" && \
     capture_changed_files "$(cat "$ROOT/.stride/task-base-ref" 2>/dev/null || echo HEAD~1)" > "$ROOT/.stride-changed-files.json.tmp" 2>/dev/null; \
   then mv -f "$ROOT/.stride-changed-files.json.tmp" "$ROOT/.stride-changed-files.json"; \
@@ -661,8 +678,12 @@ mix credo --strict
 # written to a temporary file and renamed only on success, and a failed capture
 # removes the old snapshot, so it leaves no file -- never an empty, partial or
 # previous task's one -- and the completion then sends changed_files: [].
+# (W2996) A task whose claim file (the .stride/.task-*.json whose id is
+# TASK_ID) says needs_review false or 0 captures nothing and removes a stale
+# snapshot; an absent flag or file, or an unset TASK_ID, captures as before.
 bash -c 'ROOT="${CODEX_PROJECT_DIR:-${CLAUDE_PROJECT_DIR:-}}"; if [ -z "$ROOT" ]; then d=$PWD; while [ "$d" != "/" ]; do [ -f "$d/.stride.md" ] && { ROOT=$d; break; }; d=$(dirname "$d"); done; fi; \
   [ -n "$ROOT" ] && ROOT="$(CDPATH= cd -- "$ROOT" 2>/dev/null && pwd -P)"; [ -n "$ROOT" ] || exit 0; \
+  if [ -n "${TASK_ID:-}" ]; then for TF in "$ROOT"/.stride/.task-*.json; do [ -f "$TF" ] && [ ! -L "$TF" ] && jq -e --arg n "$TASK_ID" "type == \"object\" and (.id | tostring) == \$n and (.needs_review | tostring | test(\"^[[:space:]\u0027]*(false|0)[[:space:]\u0027]*\$\"; \"i\"))" "$TF" > /dev/null 2>&1 && { rm -f "$ROOT/.stride-changed-files.json"; exit 0; }; done; fi; \
   if source "${CAPTURE_SCRIPT:-$HOME/.stride-scripts/capture-changed-files.sh}" && \
     capture_changed_files "$(cat "$ROOT/.stride/task-base-ref" 2>/dev/null || echo HEAD~1)" > "$ROOT/.stride-changed-files.json.tmp" 2>/dev/null; \
   then mv -f "$ROOT/.stride-changed-files.json.tmp" "$ROOT/.stride-changed-files.json"; \
@@ -673,27 +694,34 @@ bash -c 'ROOT="${CODEX_PROJECT_DIR:-${CLAUDE_PROJECT_DIR:-}}"; if [ -z "$ROOT" ]
 # fall back to the raw {"changed_files":[...]} object when base64 is
 # unavailable (never a bare array — G174). The inline reads run AFTER step (1)
 # wrote the snapshot. Fire-and-forget — a 4xx/5xx or network failure must NOT
-# fail this after_doing hook.
+# fail this after_doing hook. A no-review task reaches here with no snapshot,
+# because step (1) skipped it, so it makes no PUT (W2996).
 ROOT=$(bash -c 'ROOT="${CODEX_PROJECT_DIR:-${CLAUDE_PROJECT_DIR:-}}"; if [ -z "$ROOT" ]; then d=$PWD; while [ "$d" != "/" ]; do [ -f "$d/.stride.md" ] && { ROOT=$d; break; }; d=$(dirname "$d"); done; fi; \
   [ -n "$ROOT" ] && ROOT="$(CDPATH= cd -- "$ROOT" 2>/dev/null && pwd -P)"; printf "%s" "$ROOT"')
 _cf="$ROOT/.stride-changed-files.json"
+_code=''
 if [ -z "$ROOT" ] || [ ! -f "$_cf" ]; then
   :  # no root, or step (1) left no snapshot: nothing to PUT
 elif command -v base64 > /dev/null 2>&1; then
   _b64=$(base64 < "$_cf" 2>/dev/null | tr -d '\r\n')
-  curl -s -X PUT "$STRIDE_API_URL/api/tasks/$TASK_ID/changed_files" \
+  _code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "$STRIDE_API_URL/api/tasks/$TASK_ID/changed_files" \
     -H "Authorization: Bearer $STRIDE_API_TOKEN" \
     -H 'Content-Type: application/json' \
     -d "{\"changed_files\":{\"encoding\":\"base64\",\"data\":\"$_b64\"}}" \
-    > /dev/null 2>&1 || true
+    2> /dev/null) || true
 else
-  curl -s -X PUT "$STRIDE_API_URL/api/tasks/$TASK_ID/changed_files" \
+  _code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "$STRIDE_API_URL/api/tasks/$TASK_ID/changed_files" \
     -H "Authorization: Bearer $STRIDE_API_TOKEN" \
     -H 'Content-Type: application/json' \
     -d "{\"changed_files\":$(cat "$_cf")}" \
-    > /dev/null 2>&1 || true
+    2> /dev/null) || true
 fi
+# (3) (W2996) After a 2xx the server holds the diff, so the local copy is
+# removed; after 000 or any non-2xx it is kept, so the PUT can be retried.
+case "$_code" in 2*) rm -f "$_cf" ;; esac
 ```
+
+**No diff for a no-review task, and no copy left after a 2xx (W2996, a port of stride W2993).** Both capture commands above read `needs_review` from the claim response this port's hook saved as `.stride/.task-<stem>.json`, honouring only the regular file whose `id` is `TASK_ID` (a symlink is skipped, and an unset `TASK_ID` matches nothing). When it is `false` or `0` — blanks and single quotes stripped from the ends only, case ignored — the capture writes nothing and removes a snapshot an earlier attempt left, so step (2) makes no PUT. An absent flag, a missing file or a file naming another task captures and uploads exactly as before. Step (3) deletes the snapshot after a 2xx PUT and keeps it after `000` or any non-2xx. This port reads the flag from the claim file rather than from `TASK_NEEDS_REVIEW` because it has no env cache and exported variables do not survive Codex's shell turns; the rule is otherwise stride's: `docs/completion-rationale.md` § Why the No-Review Gate Reads the Claim File.
 
 The `|| true` on both lines is essential — Codex CLI runs `## after_doing`
 as a blocking hook, so a missing capture script, an unset `TASK_ID`, or a

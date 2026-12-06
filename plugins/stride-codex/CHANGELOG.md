@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.46.0] - 2026-12-06
+
+### Changed
+
+- **A task that needs no review sends no diff, and the snapshot is removed after a successful upload** (W2996, a port of stride W2993). This port's hook captures and uploads nothing, so the change lands in the agent blocks in `skills/stride-completing-tasks/SKILL.md`. The API Request Format block, both documented capture commands and the Wrapped-Body PUT block read `needs_review` from `.stride/.task-<stem>.json`, the claim response the hook saved, and honour it only when that file names the task being completed; when it is `false` or `0` (blanks and single quotes stripped from the ends only, any case) the capture writes nothing, a stale `.stride-changed-files.json` is removed, the PUT is not made and the completion sends `changed_files: []`. An absent flag or file, or one naming another task, uploads as before. The PUT block now records the HTTP status and deletes the snapshot after a 2xx, keeping it after `000` or any non-2xx; the completion block deletes nothing after its call, because the server does not persist an inline `changed_files` (D36), so only the PUT is an upload. `docs/completion-rationale.md` explains why the flag comes from the claim file rather than `TASK_NEEDS_REVIEW`. Test Group 44 runs the three blocks with curl stubbed for each case, checks the gate against stride's `task_skips_diff_upload` over one input table when the stride checkout sits beside this one, and carries a break-it check.
+
 ## [1.45.0] - 2026-12-03
 
 ### Changed

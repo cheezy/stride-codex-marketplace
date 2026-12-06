@@ -31,6 +31,12 @@ pattern are identical to the other plugins — only the writer changes.
 
 That passage was written before W2141 and W2181 gave this port a hook surface. Those hooks record loop state and refuse a Stride call that hides its response, but they never write `.stride-changed-files.json`, so the conclusion still holds while "does not support automatic hook interception" no longer does. Of the plugins it names, only stride, stride-copilot and stride-gemini ship a `hooks/stride-hook.sh`; stride-pi and stride-opencode have no `hooks/` directory.
 
+## Why the No-Review Gate Reads the Claim File
+
+*From `skills/stride-completing-tasks/SKILL.md`, API Request Format and Per-File Diff Capture (Manual, Wrapped-Body PUT).*
+
+stride W2993 made the Claude Code hook send no diff for a task that needs no review, and delete `.stride-changed-files.json` after a 2xx upload. That hook reads `TASK_NEEDS_REVIEW` from `.stride-env-cache`, written from the server's claim response, and honours it only when the cached `TASK_ID` is the task being completed. This port has neither half of that machinery: its hook keeps no env cache and captures nothing, and an exported `TASK_NEEDS_REVIEW` would not survive Codex's separate shell turns. So W2996 put the gate in the agent's own blocks and gave it the nearest equivalent source: `.stride/.task-<stem>.json`, the claim response's `data` object that this port's hook writes at claim time. The rule is unchanged — the flag comes only from the server, never from task text; it counts only when the file names this task; `false` or `0` after stripping blanks and single quotes from the ends, in any case, skips; anything else, including an absent flag or file, uploads; and the snapshot goes after a 2xx `PUT` and stays after a failure. Only the `PUT` counts as an upload: the server no longer persists an inline `changed_files` sent on `/complete` (D36), so the completion block deletes nothing after its call, and a snapshot it sent stays until the next capture replaces or removes it. The completion block finds the claim file by its own stem and matches both placeholder values; the capture commands, which have only `TASK_ID`, check every `.stride/.task-*.json` for the one whose `id` is `TASK_ID`, so they need no stem built from `TASK_IDENTIFIER` inside a single-quoted `bash -c`.
+
 ## Why stride-codex Does Not Vendor the Trust Guard
 
 *From `skills/stride-completing-tasks/SKILL.md`, Per-File Diff Capture (Manual), the trust-guard decision.*
