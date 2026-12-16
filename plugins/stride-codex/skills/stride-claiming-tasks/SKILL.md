@@ -119,7 +119,7 @@ Before claiming any task, verify these files exist:
 1. **Verify prerequisites** - Check .stride_auth.md and .stride.md exist
 2. **Find available task** - Call `GET /api/tasks/next?response_view=slim`. The answer is a short summary of the task (its identifier, type, complexity and dependencies) rather than its body; a server older than the slim view sends the full task, which works the same
 3. **Read .stride.md before_doing section** - Get the setup command
-4. **Execute before_doing hook** (blocking, 60s timeout) — Execute each line one at a time, NO permission prompts (a backslash-continued line is one logical command, not a merge of separate commands)
+4. **Execute before_doing hook** (blocking, 60s timeout) — Execute each line one at a time, one shell call per command (each call fires the claim heartbeat), NO permission prompts (a backslash-continued line is one logical command, not a merge of separate commands)
    - Capture: `exit_code`, `output`, `duration_ms`
 5. **If before_doing fails:** FIX ISSUES, do NOT proceed
 6. **Hook succeeded?** Call `POST /api/tasks/claim` WITH hook result

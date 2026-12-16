@@ -8,9 +8,11 @@
 # is exactly as skippable as the instruction it replaces. A successful claim
 # also leaves the claim pointer (W2181) and the claimed task's own record,
 # `.stride/.task-<IDENTIFIER>.json` (W2589), and downloads the claimed task's
-# attachments into `.stride/attachments/<STEM>/` (W2528). That download is
-# this script's only network call; it never executes or unpacks an attachment,
-# and property 1 below still holds for it.
+# attachments into `.stride/attachments/<STEM>/` (W2528). That download never
+# executes or unpacks an attachment, and property 1 below still holds for it.
+# The script's only other network call is the claim heartbeat (W3250, a port
+# of stride W3188/W3189): the `heartbeat` and `heartbeat-post` phases, which
+# never read stdin and post at most once a minute while a task is claimed.
 #
 # Three properties a later reader must not undo:
 #
@@ -27,6 +29,11 @@
 #      nothing else: `pre` returns before any recorder state is touched, and
 #      `post` never reaches the guard.
 #
+#      The `heartbeat` phase (PreToolUse, every tool) writes nothing to stdout
+#      either. The `heartbeat-post` phase (PostToolUse, every tool) prints one
+#      thing only, and only once after a 409 took the claim away: the fixed
+#      stop-message document, which carries no decision and blocks nothing.
+#
 #   2. It never reads `.stride/.last-api-response.json`. See
 #      own_call_response_payload below — that file is the documented hazard
 #      this port was built to avoid, and it is LIVE here because the Codex
@@ -39,7 +46,11 @@
 # DELIBERATELY OMITTED from the canonical port, so a later parity audit reads
 # these as decisions rather than gaps:
 #   - `.stride.md` section execution (`run_stride_section`) — see 3 above.
-#   - The env cache (`.stride-env-cache`) and `apply_env_lines`.
+#     So the heartbeat between a section's commands has no runner here: the
+#     agent runs each command as its own shell call, and each call heartbeats.
+#   - The env cache (`.stride-env-cache`) and `apply_env_lines`. The heartbeat
+#     keeps only TASK_ID, TASK_CLAIM_ID and AGENT_NAME, in env-cache form, in
+#     `.stride/.heartbeat-claim` (W3250).
 #   - Per-file diff capture and `self_heal_changed_files_upload`.
 #   - `after_goal` routing and `export_after_goal_env`.
 #   - The sub-skill activation gate (Codex has no equivalent tool event).
@@ -64,6 +75,392 @@ PHASE="${1:-}"
 # sections at all.
 
 [ -n "$PHASE" ] || exit 0
+
+# --- (W3250) Heartbeat-only path, a port of stride W3188 and W3189 ----------
+# hooks.json runs `stride-hook.sh heartbeat` before every tool call and
+# `stride-hook.sh heartbeat-post` after it (matcher "*"), so a working agent
+# keeps its claimed task's signal fresh and its claim extended with no
+# background process and no instruction it could skip. The block sits ABOVE
+# `INPUT=$(cat)` and every other definition on purpose.
+#
+# THIS PATH NEVER READS STDIN. The hook input carries the tool input, and the
+# tool input can hold a token. So the project root is found here WITHOUT the
+# event's `.cwd` (the D410 block below reads it from stdin): CODEX_PROJECT_DIR,
+# then CLAUDE_PROJECT_DIR, then the nearest directory at or above $PWD holding
+# .stride.md. No root, no heartbeat.
+#
+# The claimed task is read from .stride/.heartbeat-claim, which the claim arm
+# below writes from the claim's own response in the env-cache form
+# (TASK_ID, TASK_CLAIM_ID, AGENT_NAME). This port keeps no .stride-env-cache,
+# so ENV_CACHE names that file and the functions below stay the stride
+# functions. From STRIDE_HEARTBEAT_INTERVAL to the end of the dispatch, this
+# block is stride/hooks/stride-hook.sh's W3188/W3189 block verbatim except for
+# the manifest path (.codex-plugin) and client.plugin ("stride-codex");
+# test-stride-hook.sh Group 45 holds that parity.
+#
+# Codex runs no `.stride.md` section from a hook (property 3 above), so there
+# is no section runner to heartbeat between commands; the skills have the
+# agent run each hook command as its own shell call, and each of those calls
+# fires this heartbeat. See README.md "The heartbeat".
+case "$PHASE" in
+  heartbeat | heartbeat-post)
+    PROJECT_DIR="${CODEX_PROJECT_DIR:-${CLAUDE_PROJECT_DIR:-}}"
+    if [ -z "$PROJECT_DIR" ]; then
+      _walk="$PWD"
+      while [ -n "$_walk" ] && [ "$_walk" != "/" ]; do
+        if [ -f "$_walk/.stride.md" ]; then
+          PROJECT_DIR=$(CDPATH= cd -- "$_walk" 2>/dev/null && pwd -P) || PROJECT_DIR=""
+          [ -n "$PROJECT_DIR" ] || PROJECT_DIR="$_walk"
+          break
+        fi
+        _up=$(dirname -- "$_walk")
+        [ "$_up" != "$_walk" ] || break
+        _walk=$_up
+      done
+    fi
+    [ -n "$PROJECT_DIR" ] || exit 0
+    STRIDE_MD="$PROJECT_DIR/.stride.md"
+    ENV_CACHE="$PROJECT_DIR/.stride/.heartbeat-claim"
+    ;;
+esac
+
+STRIDE_HEARTBEAT_INTERVAL=60
+STRIDE_HEARTBEAT_UA='curl/8.0 (stride-heartbeat)'
+# (W3189) The fixed text an agent receives once its claim is gone. ASCII on
+# purpose: stride-hook.ps1 has no BOM, so Windows PowerShell 5.1 would misread
+# an em dash, and both twins must print the same bytes. Nothing from the
+# server's response is ever added to it.
+STRIDE_STOP_NOTICE='this task is no longer yours - stop and run the next-task step'
+
+# True when STRIDE_LIVE_REPORTING turns reporting off: 0, false, off or no, in
+# any case. Unset or anything else leaves it on (decision 20: no feature flag).
+stride_live_reporting_env_off() {
+  case "${STRIDE_LIVE_REPORTING:-}" in
+    0 | [Ff][Aa][Ll][Ss][Ee] | [Oo][Ff][Ff] | [Nn][Oo]) return 0 ;;
+  esac
+  return 1
+}
+
+# True when .stride.md holds a `live_reporting: off` line (or false, no, 0)
+# outside a ``` fence. Fenced lines are hook commands, never settings.
+stride_live_reporting_file_off() {
+  [ -f "$STRIDE_MD" ] || return 1
+  LC_ALL=C awk '
+    /^[ \t]*```/ { fence = !fence; next }
+    !fence {
+      line = tolower($0)
+      sub(/\r$/, "", line)
+      if (line ~ /^live_reporting:[ \t]*(off|false|no|0)[ \t]*$/) { found = 1; exit }
+    }
+    END { exit(found ? 0 : 1) }
+  ' "$STRIDE_MD" 2>/dev/null
+}
+
+# Prints TASK_ID, TASK_CLAIM_ID and AGENT_NAME from the env cache, one per
+# line, each empty when absent. Quote-aware: a multi-line TASK_DESCRIPTION is
+# task text, so a continuation line inside it that reads `TASK_ID='1'` is a
+# forgery and is skipped. Only single-line values with no embedded quote are
+# taken; the last top-level record wins, as `source` would have it.
+stride_heartbeat_read_cache() {
+  LC_ALL=C awk -v q="'" '
+    function scan(s,   i, c) {
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (inq) { if (c == q) inq = 0 }
+        else if (esc) { esc = 0 }
+        else if (c == "\\") { esc = 1 }
+        else if (c == q) { inq = 1 }
+      }
+    }
+    function val(s,   v) {
+      v = substr(s, index(s, "=") + 1)
+      sub(/\r$/, "", v)
+      if (length(v) >= 2 && substr(v, 1, 1) == q && substr(v, length(v), 1) == q) {
+        v = substr(v, 2, length(v) - 2)
+        if (index(v, q) == 0) return v
+      }
+      return ""
+    }
+    BEGIN { inq = 0; esc = 0 }
+    {
+      if (!inq) {
+        if (substr($0, 1, 8) == "TASK_ID=") tid = val($0)
+        else if (substr($0, 1, 14) == "TASK_CLAIM_ID=") cid = val($0)
+        else if (substr($0, 1, 11) == "AGENT_NAME=") agent = val($0)
+      }
+      scan($0)
+    }
+    # A closing "." line, so an empty AGENT_NAME survives the strip of
+    # trailing newlines by command substitution and cannot shift the claim
+    # id into its place.
+    END { printf "%s\n%s\n%s\n.\n", tid, cid, agent }
+  ' "$ENV_CACHE" 2>/dev/null
+}
+
+# True (0) when a heartbeat is due: the stamp is missing, unreadable, not a
+# number, more than STRIDE_HEARTBEAT_INTERVAL seconds old, or in the future
+# (a future stamp would otherwise silence the heartbeat until the clock caught
+# up, so it costs at most one extra post and is rewritten).
+stride_heartbeat_due() {
+  local _stamp="$1" _now="$2" _last="" _age
+  [ -f "$_stamp" ] || return 0
+  { IFS= read -r _last < "$_stamp"; } 2>/dev/null || :
+  _last=${_last%$'\r'}
+  case "$_last" in
+    '' | *[!0-9]*) return 0 ;;
+  esac
+  [ "${#_last}" -le 12 ] || return 0
+  _age=$(( _now - _last ))
+  [ "$_age" -gt "$STRIDE_HEARTBEAT_INTERVAL" ] && return 0
+  [ "$_age" -lt 0 ] && return 0
+  return 1
+}
+
+# The plugin version from .codex-plugin/plugin.json beside this script, or
+# empty. Read with sed rather than jq, which may be missing.
+stride_plugin_version() {
+  local _dir _manifest _v=""
+  _dir=$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd) || return 0
+  _manifest="$_dir/../.codex-plugin/plugin.json"
+  [ -f "$_manifest" ] || return 0
+  _v=$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*$/\1/p' "$_manifest" 2>/dev/null | head -n 1)
+  case "$_v" in
+    '' | *[!0-9A-Za-z.+-]*) return 0 ;;
+  esac
+  [ "${#_v}" -le 40 ] || return 0
+  printf '%s' "$_v"
+}
+
+# The request body: compact JSON in a fixed key order, built by hand so the
+# PowerShell twin can produce the same bytes. agent_name and client are left
+# out rather than escaped when their value is outside a JSON-safe charset.
+stride_heartbeat_body() {
+  local _cid="$1" _agent="$2" _ver="$3" _body
+  _body="{\"claim_id\":$_cid"
+  case "$_agent" in
+    '' | *[!A-Za-z0-9\ ._:\(\)/+-]*) : ;;
+    *) [ "${#_agent}" -le 255 ] && _body="$_body,\"agent_name\":\"$_agent\"" ;;
+  esac
+  _body="$_body,\"events\":[{\"step\":\"heartbeat\"}]"
+  [ -n "$_ver" ] && _body="$_body,\"client\":{\"plugin\":\"stride-codex\",\"version\":\"$_ver\"}"
+  printf '%s}' "$_body"
+}
+
+# The production API URL and token from .stride_auth.md, and nothing else: no
+# fallback to the tool input, which this path never reads. Each is validated so
+# a CR or LF can never reach a header.
+stride_heartbeat_auth_url() {
+  local _auth="$PROJECT_DIR/.stride_auth.md" _url=""
+  [ -f "$_auth" ] || return 0
+  _url=$(grep -E '\*\*API URL:\*\*' "$_auth" 2>/dev/null | grep -oE 'https?://[A-Za-z0-9._:/-]+' | head -n 1)
+  _url=${_url%/}
+  printf '%s' "$_url" | grep -qE '^https?://[A-Za-z0-9._:-]+(/[A-Za-z0-9._/-]*)?$' || return 0
+  # Plain http only to a loopback API: the token rides in every heartbeat, so
+  # it never crosses a network in clear. The host is anchored exactly, as the
+  # attachment fetch anchors it (that rule also admits [::1], which this URL
+  # charset cannot carry), with an optional port and path; a prefix match
+  # would admit a DNS name such as 127.0.0.1.example.com.
+  case "$_url" in
+    https://*) ;;
+    *) printf '%s' "$_url" | grep -qE '^http://(localhost|127\.0\.0\.1)(:[0-9]+)?(/[A-Za-z0-9._/-]*)?$' || return 0 ;;
+  esac
+  printf '%s' "$_url"
+}
+
+stride_heartbeat_auth_token() {
+  local _auth="$PROJECT_DIR/.stride_auth.md" _tok=""
+  [ -f "$_auth" ] || return 0
+  _tok=$(grep -E '\*\*API Token:\*\*' "$_auth" 2>/dev/null | grep -oE '`[^`]+`' | head -n 1 | tr -d '`')
+  case "$_tok" in
+    '' | *[!A-Za-z0-9._~+/=-]*) return 0 ;;
+  esac
+  printf '%s' "$_tok"
+}
+
+# One line to .stride/heartbeat.log, which is rotated once past 64 KiB. Only
+# fixed fields are ever written: task id, HTTP status, curl exit and a server
+# error code of [a-z_]. Never the token, a header or a response body.
+stride_heartbeat_log() {
+  local _dir="$PROJECT_DIR/.stride" _log _size
+  _log="$_dir/heartbeat.log"
+  mkdir -p "$_dir" 2>/dev/null || return 0
+  if [ -f "$_log" ]; then
+    _size=$(wc -c < "$_log" 2>/dev/null | tr -d ' ')
+    case "$_size" in
+      '' | *[!0-9]*) : ;;
+      *) [ "$_size" -gt 65536 ] && mv -f "$_log" "$_log.1" 2>/dev/null ;;
+    esac
+  fi
+  printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)" "$1" >> "$_log" 2>/dev/null || :
+}
+
+# (W3189) True for the 409 codes that mean this agent no longer holds the
+# claim. Any other 409 still stops the heartbeat, with no notice.
+stride_heartbeat_stop_code_notifies() {
+  case "$1" in
+    claim_released | claim_expired | not_claim_holder) return 0 ;;
+  esac
+  return 1
+}
+
+# (W3189) Leaves .stride/.heartbeat-notice holding "tid:cid code", written to a
+# temp file and moved so a reader never sees half a line.
+stride_heartbeat_record_notice() {
+  local _dir="$PROJECT_DIR/.stride" _tmp
+  _tmp=$(mktemp "$_dir/.heartbeat-notice.XXXXXX" 2>/dev/null) || return 0
+  if printf '%s:%s %s\n' "$1" "$2" "$3" > "$_tmp" 2>/dev/null; then
+    mv -f "$_tmp" "$_dir/.heartbeat-notice" 2>/dev/null || rm -f "$_tmp" 2>/dev/null
+  else
+    rm -f "$_tmp" 2>/dev/null
+  fi
+  return 0
+}
+
+# (W3189) The one line the PostToolUse heartbeat prints for a stop notice:
+# exit 0 with additionalContext for the model and systemMessage for the user.
+# No decision or continue key, so the tool call is never blocked.
+stride_heartbeat_stop_json() {
+  printf '{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"%s"},"systemMessage":"%s"}\n' \
+    "$STRIDE_STOP_NOTICE" "$STRIDE_STOP_NOTICE"
+}
+
+# (W3189) Hands a pending stop notice to the agent exactly once. The notice is
+# claimed by renaming it, so of two heartbeats racing only one prints. It is
+# printed only while the env cache still names the same task:claim pair; a
+# notice for an older claim (the task was claimed again since) is dropped.
+# Runs before the due check and whatever STRIDE_LIVE_REPORTING says: a notice
+# exists only because a heartbeat went out, and the agent must still stop.
+stride_heartbeat_deliver_notice() {
+  local _dir="$PROJECT_DIR/.stride" _notice _taken _line="" _pair _out _tid _rest _cid
+  _notice="$_dir/.heartbeat-notice"
+  [ -f "$_notice" ] || return 0
+  _taken="$_dir/.heartbeat-notice-taken.$$"
+  mv "$_notice" "$_taken" 2>/dev/null || return 0
+  { IFS= read -r _line < "$_taken"; } 2>/dev/null || :
+  rm -f "$_taken" 2>/dev/null
+  _line=${_line%$'\r'}
+  _pair=${_line%% *}
+  [ -f "$ENV_CACHE" ] || return 0
+  _out=$(stride_heartbeat_read_cache) || return 0
+  _tid=${_out%%$'\n'*}
+  _rest=${_out#*$'\n'}
+  _cid=${_rest%%$'\n'*}
+  [ -n "$_tid" ] && [ -n "$_cid" ] || return 0
+  [ "$_pair" = "$_tid:$_cid" ] || return 0
+  stride_heartbeat_stop_json
+  return 0
+}
+
+# The post itself, run in the background by stride_heartbeat_main. The token
+# reaches curl on stdin (-H @-), never in its argv, the stride-wait.sh pattern.
+stride_heartbeat_send() {
+  local _tid="$1" _cid="$2" _body="$3" _url="$4" _tok="$5"
+  local _dir="$PROJECT_DIR/.stride" _resp _code _rc _err
+  command -v curl > /dev/null 2>&1 || { stride_heartbeat_log "task=$_tid error=curl_missing"; return 0; }
+  _resp=$(umask 077 && mktemp "$_dir/.heartbeat-resp.XXXXXX" 2>/dev/null) || return 0
+  _code=$(printf 'Authorization: Bearer %s\n' "$_tok" | curl -q -sS --globoff --proto '=http,https' \
+    --connect-timeout 2 --max-time 2 -X POST -A "$STRIDE_HEARTBEAT_UA" \
+    -H 'Content-Type: application/json' -H @- --data-binary "$_body" \
+    -o "$_resp" -w '%{http_code}' "$_url/api/tasks/$_tid/activity" 2>/dev/null)
+  _rc=$?
+  case "$_code" in
+    [0-9][0-9][0-9]) : ;;
+    *) _code=000 ;;
+  esac
+  _err=$(grep -oE '"error"[[:space:]]*:[[:space:]]*"[a-z_]{1,40}"' "$_resp" 2>/dev/null | head -n 1 | sed 's/.*"\([a-z_]*\)"$/\1/')
+  case "$_code" in
+    2[0-9][0-9])
+      rm -f "$_dir/.heartbeat-404" 2>/dev/null
+      # The directive is read and ignored while it is null (design section 14.1).
+      grep -qE '"directive"[[:space:]]*:[[:space:]]*null' "$_resp" 2>/dev/null \
+        || stride_heartbeat_log "task=$_tid http=$_code directive_ignored"
+      ;;
+    404)
+      # An older server has no activity route: say so once, not every minute.
+      if [ ! -f "$_dir/.heartbeat-404" ]; then
+        : > "$_dir/.heartbeat-404" 2>/dev/null
+        stride_heartbeat_log "task=$_tid http=404 error=${_err:-not_found} (logged once)"
+      fi
+      ;;
+    409)
+      # The claim is gone (released, expired or another holder's): stop for
+      # this task:claim pair, so a completed task is not posted every minute.
+      # (W3189) The three claim-gone codes also leave a notice the next
+      # PostToolUse heartbeat hands to the agent as its stop message.
+      stride_heartbeat_stop_code_notifies "$_err" \
+        && stride_heartbeat_record_notice "$_tid" "$_cid" "$_err"
+      printf '%s:%s\n' "$_tid" "$_cid" > "$_dir/.heartbeat-stopped" 2>/dev/null
+      stride_heartbeat_log "task=$_tid http=409 error=${_err:-conflict} stopped"
+      ;;
+    *)
+      stride_heartbeat_log "task=$_tid http=$_code curl_exit=$_rc${_err:+ error=$_err}"
+      ;;
+  esac
+  rm -f "$_resp" 2>/dev/null
+  return 0
+}
+
+stride_heartbeat_main() {
+  local _dir="$PROJECT_DIR/.stride" _stamp _now _out _rest _tid _cid _agent
+  local _stopped="" _url _tok _tmp _body
+  [ -f "$STRIDE_MD" ] || return 0
+  [ -f "$ENV_CACHE" ] || return 0
+  stride_live_reporting_env_off && return 0
+  _stamp="$_dir/.heartbeat-last"
+  _now=$(date +%s 2>/dev/null)
+  case "$_now" in
+    '' | *[!0-9]*) return 0 ;;
+  esac
+  stride_heartbeat_due "$_stamp" "$_now" || return 0
+
+  _out=$(stride_heartbeat_read_cache) || return 0
+  _tid=${_out%%$'\n'*}
+  _rest=${_out#*$'\n'}
+  _cid=${_rest%%$'\n'*}
+  _agent=${_rest#*$'\n'}
+  _agent=${_agent%%$'\n'*}
+  case "$_tid" in '' | *[!0-9]*) return 0 ;; esac
+  case "$_cid" in '' | *[!0-9]*) return 0 ;; esac
+  [ "${#_tid}" -le 18 ] && [ "${#_cid}" -le 18 ] || return 0
+
+  if [ -f "$_dir/.heartbeat-stopped" ]; then
+    { IFS= read -r _stopped < "$_dir/.heartbeat-stopped"; } 2>/dev/null || :
+    [ "$_stopped" = "$_tid:$_cid" ] && return 0
+  fi
+  stride_live_reporting_file_off && return 0
+
+  _url=$(stride_heartbeat_auth_url)
+  _tok=$(stride_heartbeat_auth_token)
+  [ -n "$_url" ] && [ -n "$_tok" ] || return 0
+
+  # Stamp BEFORE sending, and send nothing when the stamp cannot be written:
+  # an unwritable .stride/ must not turn into a post on every tool call.
+  mkdir -p "$_dir" 2>/dev/null || return 0
+  _tmp=$(mktemp "$_dir/.heartbeat-last.XXXXXX" 2>/dev/null) || return 0
+  if ! printf '%s\n' "$_now" > "$_tmp" 2>/dev/null || ! mv -f "$_tmp" "$_stamp" 2>/dev/null; then
+    rm -f "$_tmp" 2>/dev/null
+    return 0
+  fi
+
+  _body=$(stride_heartbeat_body "$_cid" "$_agent" "$(stride_plugin_version)")
+  # Every fd redirected: a child holding the caller's stdout would make Claude
+  # Code (or a test's $(...)) wait for the post after all.
+  ( stride_heartbeat_send "$_tid" "$_cid" "$_body" "$_url" "$_tok" ) < /dev/null > /dev/null 2>&1 &
+  return 0
+}
+
+# (W3189) hooks.json runs `heartbeat-post` on PostToolUse and `heartbeat` on
+# PreToolUse: the phase never reads stdin, so its argument is the only way it
+# can know which event fired, and only PostToolUse delivers a stop notice.
+if [ "$PHASE" = "heartbeat-post" ] && [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
+  stride_heartbeat_deliver_notice
+  stride_heartbeat_main
+  exit 0
+fi
+if [ "$PHASE" = "heartbeat" ] && [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
+  stride_heartbeat_main
+  exit 0
+fi
 
 INPUT=$(cat)
 [ -n "$INPUT" ] || exit 0
@@ -1099,6 +1496,41 @@ write_claim_state() {
   return 0
 }
 
+# W3250 (stride W3188). The heartbeat's claim record,
+# .stride/.heartbeat-claim: TASK_ID, TASK_CLAIM_ID and AGENT_NAME in the
+# env-cache form stride_heartbeat_read_cache parses, one KEY='value' per line.
+# Arguments are already validated by the claim arm (digits only; the agent
+# name from an enumerated charset with no quote or newline), so every value is
+# single-quotable as is. Same symlink refusals, atomic staging and never-fatal
+# contract as write_claim_state; diagnostics go to stderr only.
+write_heartbeat_claim() {
+  local _tid="$1" _cid="$2" _agent="${3:-}" _file="$PROJECT_DIR/.stride/.heartbeat-claim" _tmp
+  if [ -L "$PROJECT_DIR/.stride" ] || [ -L "$_file" ]; then
+    printf 'stride-hook: .stride or the heartbeat claim path is a symlink; no heartbeat for this claim\n' >&2
+    return 0
+  fi
+  if [ -e "$_file" ] && [ ! -f "$_file" ]; then
+    printf 'stride-hook: the heartbeat claim path is not a regular file; no heartbeat for this claim\n' >&2
+    return 0
+  fi
+  mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null || return 0
+  _tmp=$(mktemp "$PROJECT_DIR/.stride/heartbeat-claim.XXXXXX" 2>/dev/null) || {
+    printf 'stride-hook: could not stage the heartbeat claim; continuing\n' >&2
+    return 0
+  }
+  if { printf "TASK_ID='%s'\nTASK_CLAIM_ID='%s'\n" "$_tid" "$_cid"
+       [ -z "$_agent" ] || printf "AGENT_NAME='%s'\n" "$_agent"; } > "$_tmp" 2>/dev/null; then
+    mv -f "$_tmp" "$_file" 2>/dev/null || {
+      printf 'stride-hook: could not move the heartbeat claim into place; continuing\n' >&2
+      rm -f "$_tmp" 2>/dev/null
+    }
+  else
+    printf 'stride-hook: could not write the heartbeat claim; continuing\n' >&2
+    rm -f "$_tmp" 2>/dev/null
+  fi
+  return 0
+}
+
 # W2589 (stride's W2248). The claimed task's own record,
 # .stride/.task-<IDENTIFIER>.json: the claim response's `data` object, so the
 # dispatches that follow can name a file instead of retyping the task's fields
@@ -1635,6 +2067,27 @@ if [ "$HOOK_NAME" = "before_doing" ]; then
         2>/dev/null) || _claim_json=""
       [ -n "$_claim_json" ] && write_claim_state "$_claim_json"
     fi
+  fi
+
+  # W3250 (stride W3188): the heartbeat's claim record, cleared
+  # UNCONDITIONALLY and rewritten only from THIS call's own response, so a
+  # failed claim, an older server with no claim_id, or an unparsable body
+  # leaves no record and no heartbeat. claim_id sits at the envelope root
+  # beside `hook`, not under `data`; the filter is stride's, byte for byte.
+  if [ ! -L "$PROJECT_DIR/.stride" ]; then
+    rm -f "$PROJECT_DIR/.stride/.heartbeat-claim" 2>/dev/null || true
+  fi
+  _hb_tid=$(printf '%s' "$_claim_payload" | jq -r 'if (type == "object") and ((.data | type) == "object") and ((.data.id | type) == "number") and .data.id > 0 and ((.data.id | floor) == .data.id) then (.data.id | tostring) else empty end' 2>/dev/null || true)
+  _hb_cid=$(printf '%s' "$_claim_payload" | jq -r 'if (type == "object") and ((.claim_id | type) == "number") and .claim_id > 0 and ((.claim_id | floor) == .claim_id) then (.claim_id | tostring) else empty end' 2>/dev/null || true)
+  case "$_hb_tid" in '' | *[!0123456789]*) _hb_tid="" ;; esac
+  case "$_hb_cid" in '' | *[!0123456789]*) _hb_cid="" ;; esac
+  _hb_agent=$(printf '%s' "$_claim_payload" | jq -r 'try (if (.hook.env.AGENT_NAME | type) == "string" then .hook.env.AGENT_NAME else empty end) catch empty' 2>/dev/null || true)
+  case "$_hb_agent" in
+    *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789\ ._:\(\)/+-]*) _hb_agent="" ;;
+  esac
+  [ "${#_hb_agent}" -le 255 ] || _hb_agent=""
+  if [ -n "$_hb_tid" ] && [ -n "$_hb_cid" ] && [ "${#_hb_tid}" -le 18 ] && [ "${#_hb_cid}" -le 18 ]; then
+    write_heartbeat_claim "$_hb_tid" "$_hb_cid" "$_hb_agent"
   fi
 
   # W2589: the task file, from the same own-call body and nothing else. It is

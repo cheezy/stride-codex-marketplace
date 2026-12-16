@@ -248,12 +248,16 @@ The `stride-creating-tasks`, `stride-enriching-tasks`, and `stride-workflow` ski
 
 ## Hook Execution
 
-**Codex CLI does have a hook system** (stable since rust-v0.124.0), and this plugin registers one hook — see [The Stride hook surface](#the-stride-hook-surface) below. That hook records loop state and downloads a claimed task's attachments; **it never executes a `.stride.md` section.** Executing those remains the agent's job: it reads the file and runs each command via shell.
+**Codex CLI does have a hook system** (stable since rust-v0.124.0), and this plugin registers one hook script — see [The Stride hook surface](#the-stride-hook-surface) below. That script records loop state, downloads a claimed task's attachments and sends the claim heartbeat; **it never executes a `.stride.md` section.** Executing those remains the agent's job: it reads the file and runs each command via shell.
 
 ### The Stride hook surface
 
-`hooks/hooks.json` registers **two** handlers: a `PostToolUse` handler on the
-`Bash` matcher running `hooks/stride-hook.sh post`, and a `Stop` handler
+`hooks/hooks.json` registers **five** handlers: a `PreToolUse` handler on the
+`Bash` matcher running `hooks/stride-hook.sh pre` (the stdout-preservation
+guard), a `PostToolUse` handler on the `Bash` matcher running
+`hooks/stride-hook.sh post`, a `PreToolUse` and a `PostToolUse` handler on
+every tool (`*`) running `hooks/stride-hook.sh heartbeat` and
+`heartbeat-post` (see [The heartbeat](#the-heartbeat)), and a `Stop` handler
 running `hooks/stride-stop-gate.sh`. Codex discovers a plugin-bundled
 `hooks/hooks.json` by default, alongside `~/.codex/hooks.json`,
 `<repo>/.codex/hooks.json` and the `config.toml` `[hooks]` tables.
@@ -285,13 +289,75 @@ The record is written by the hook rather than by the agent on purpose: an
 agent-written marker is exactly as skippable as the instruction it replaces,
 and this file is meant to be evidence the agent cannot forget to leave.
 
-It never writes to stdout, always exits 0, and never fails a completion
-because the record could not be written — the record is a gate input, not a
-correctness dependency. Its only network call is that attachment download. It
+Its `post` phase never writes to stdout, always exits 0, and never fails a
+completion because the record could not be written — the record is a gate
+input, not a correctness dependency. Its only network calls are that
+attachment download and the heartbeat below. It
 executes no `.stride.md` section, and reads the API response only from the hook event for the call
 being hooked, never from `.stride/.last-api-response.json` (that file survives
 across calls, so a truncated or 422 response would otherwise inherit the
 previous claim's payload and record a completion that never happened).
+
+#### The heartbeat
+
+While you hold a claim, the hook tells Stride the agent is still working
+(a port of stride W3188 and W3189). The server shows the agent as alive on the
+board and extends the claim by 60 minutes on each heartbeat; without it a
+working agent looks stuck after 30 minutes and can lose a claim it is still
+working.
+
+- **When.** On every tool call Codex hooks (the `*` entries), at most once a
+  minute: `.stride/.heartbeat-last` holds the time of the last post, and a
+  post is due only when it is more than 60 seconds old.
+- **What.** `POST /api/tasks/<id>/activity` with the body
+  `{"claim_id":<n>,"agent_name":"<agent>","events":[{"step":"heartbeat"}],"client":{"plugin":"stride-codex","version":"<v>"}}`.
+  Nothing else is sent: never the tool input, never hook output, never task
+  text. The phase never reads the hook's stdin.
+- **Which claim.** The claim response's `claim_id` is written, with the task
+  id and agent name, to `.stride/.heartbeat-claim` (the `TASK_CLAIM_ID` the
+  other plugins keep in `.stride-env-cache`, which this port does not keep).
+  An older server sends no `claim_id`, so no heartbeat is sent.
+- **Where.** The API URL and token come from `.stride_auth.md` only. The URL
+  must be `https`, or plain `http` to exactly `localhost` or `127.0.0.1`; the
+  token goes to curl on stdin, never on a command line.
+- **Never in the way.** The post runs in the background with a 2-second limit
+  and the hook always exits 0. Failures go to `.stride/heartbeat.log` (rotated
+  past 64 KiB) as fixed fields only: task id, HTTP status, curl exit and a
+  server error code. A 404 (an older server) is logged once.
+- **The stop message.** A `409` with `claim_released`, `claim_expired` or
+  `not_claim_holder` means the task is no longer yours. On the next tool call
+  the `PostToolUse` heartbeat hands the agent this fixed text, once, as
+  `additionalContext` (and `systemMessage` for you):
+  `this task is no longer yours - stop and run the next-task step`. Nothing
+  from the server's response is ever added to it. Any other 409 stops the
+  heartbeat for that claim with no message.
+- **Between hook commands.** Codex runs no `.stride.md` section from a hook,
+  so there is no section runner to heartbeat between commands. Instead the
+  agent runs each hook command as one shell call per command (see
+  [Hook Execution Rules](#hook-execution-rules)), and each of those calls
+  fires the heartbeat, so a long `after_doing` still heartbeats once the last
+  post is over 60 seconds old. A single command that runs longer than 60
+  seconds sends nothing until it ends.
+- **Opting out.** Set `STRIDE_LIVE_REPORTING` to `0`, `false`, `off` or `no`,
+  or put a line `live_reporting: off` in `.stride.md` outside a code fence.
+  A stop message already pending is still delivered.
+
+What this runtime cannot promise, as the porting guide asks a port to say:
+
+- **Not every tool fires a hook.** Codex documents that `PreToolUse` and
+  `PostToolUse` fire for shell commands, `apply_patch`, MCP tools the model
+  calls and other local function tools, but not for hosted tools such as web
+  search or for direct MCP App calls. Those calls send no heartbeat.
+- **Whether the model acts on the stop message is unverified.** Codex adds
+  `PostToolUse` `additionalContext` "as extra developer context" and shows
+  `systemMessage` as a warning; nothing verifies the agent stops. If it does
+  not, its next Stride API call for the task fails, because the claim is gone.
+- **No PowerShell twin.** On Windows without a bash on `PATH` no heartbeat is
+  sent, like the rest of this hook.
+- **The project root** for the heartbeat is `CODEX_PROJECT_DIR`, then
+  `CLAUDE_PROJECT_DIR`, then the nearest directory at or above the hook's
+  working directory holding `.stride.md` — never the event's `.cwd`, because
+  that would mean reading stdin.
 
 #### Attachments in the workflow
 
@@ -435,6 +501,19 @@ There are two install shapes, and they differ here:
   ```json
   {
     "hooks": {
+      "PreToolUse": [
+        {
+          "matcher": "*",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "/absolute/path/to/.agents/hooks/stride-hook.sh heartbeat",
+              "async": false,
+              "timeout": 5
+            }
+          ]
+        }
+      ],
       "PostToolUse": [
         {
           "matcher": "Bash",
@@ -444,6 +523,17 @@ There are two install shapes, and they differ here:
               "command": "/absolute/path/to/.agents/hooks/stride-hook.sh post",
               "async": false,
               "timeout": 60
+            }
+          ]
+        },
+        {
+          "matcher": "*",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "/absolute/path/to/.agents/hooks/stride-hook.sh heartbeat-post",
+              "async": false,
+              "timeout": 5
             }
           ]
         }
@@ -513,7 +603,7 @@ If the hook never appears to fire, check these in order:
 
 ### Hook Execution Rules
 
-- Execute each command line **one at a time** — do not combine into a single script. A line ending in a trailing backslash (`\`) continues onto the next physical line, and the joined text is a single logical command; "one at a time" targets logical commands, not physical lines, and does not license merging unrelated commands into one opaque script.
+- Execute each command line **one at a time**, one shell call per command — do not combine into a single script. Each call fires the claim heartbeat, so merging commands also silences it. A line ending in a trailing backslash (`\`) continues onto the next physical line, and the joined text is a single logical command; "one at a time" targets logical commands, not physical lines, and does not license merging unrelated commands into one opaque script.
 - **Never prompt for permission** — hooks are pre-authorized by the user who authored them
 - Capture exit codes — a non-zero exit code means the hook failed
 - Include each hook result in the matching API call: `before_doing_result` on the `POST /api/tasks/claim` body; `after_doing_result` and `before_review_result` on the `PATCH /api/tasks/:id/complete` body. (`after_goal` results POST separately to `PATCH /api/tasks/:goal_id/after_goal`.)

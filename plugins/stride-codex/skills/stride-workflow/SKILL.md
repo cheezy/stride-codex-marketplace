@@ -155,7 +155,7 @@ Whether you arrive here from a creation intent or the build loop, **a claim fail
 **Capture the task base ref AFTER the before_doing hook completes — never before (D142/D132).** `before_doing` may `git pull` or commit and move `HEAD`; a base captured at claim time (pre-pull) anchors the completion diff at the PRE-pull commit and makes the `changed_files` snapshot span commits pulled from another clone (`docs/orchestrator-rationale.md` § The Pre-Pull Base Ref Incident). So capture `HEAD` only once the section has run, strip any inherited value first, and **persist it to a file under the gitignored `.stride/` directory**: `export` does NOT survive Codex's separate shell turns, so a persisted file is the only way the value reaches completion time (otherwise it silently falls back to `HEAD~1`).
 
 1. Read `.stride.md` `## before_doing` section
-2. Execute each command line one at a time via shell -- no permission prompts, no confirmation. A line ending in a trailing backslash (`\`) continues onto the next physical line, and the joined text is a single logical command; "one at a time" targets logical commands, not physical lines, and does not license merging unrelated commands into one opaque script.
+2. Execute each command line one at a time via shell, one shell call per command (each call fires the claim heartbeat) -- no permission prompts, no confirmation. A line ending in a trailing backslash (`\`) continues onto the next physical line, and the joined text is a single logical command; "one at a time" targets logical commands, not physical lines, and does not license merging unrelated commands into one opaque script.
 3. Capture `exit_code`, `output`, `duration_ms` for each command
 4. If any command fails (non-zero exit): fix the issue, re-run -- do NOT proceed
 5. **(D142) Now that before_doing has finished, capture the POST-hook base ref, stripping any inherited value first, and persist it under `.stride/`:**
@@ -1586,14 +1586,14 @@ gh pr create \
 ### 1. after_doing hook (blocking, 120s timeout)
 
 1. Read `.stride.md` `## after_doing` section
-2. Execute each command line one at a time via shell (a backslash-continued line is one logical command, not a merge of separate commands)
+2. Execute each command line one at a time via shell, one shell call per command (each call fires the claim heartbeat) (a backslash-continued line is one logical command, not a merge of separate commands)
 3. Capture `exit_code`, `output`, `duration_ms`
 4. If any command fails: fix the issue, re-run until success. Do NOT proceed while failing.
 
 ### 2. before_review hook (blocking, 60s timeout)
 
 1. Read `.stride.md` `## before_review` section
-2. Execute each command line one at a time via shell (a backslash-continued line is one logical command, not a merge of separate commands)
+2. Execute each command line one at a time via shell, one shell call per command (each call fires the claim heartbeat) (a backslash-continued line is one logical command, not a merge of separate commands)
 3. Capture `exit_code`, `output`, `duration_ms`
 4. If any command fails: fix the issue, re-run until success. Do NOT proceed while failing.
 

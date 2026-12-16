@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.47.0] - 2026-12-16
+
+### Added
+
+- **The claim heartbeat and the 409 stop message** (W3250, a port of stride W3188 and W3189). `hooks/hooks.json` registers `hooks/stride-hook.sh heartbeat` on `PreToolUse` and `heartbeat-post` on `PostToolUse` for every tool (`*`, appended after the `Bash` entries). While a task is claimed they post `POST /api/tasks/<id>/activity` at most once a minute, with stride's compact fixed-order body (`client.plugin` is `stride-codex`), the token on curl's stdin, `https` or loopback-only `http`, a 2-second background post and exit 0 always; failures go to `.stride/heartbeat.log` as fixed fields. The claim arm writes the claim response's `claim_id` as `TASK_CLAIM_ID`, with the task id and agent name, to `.stride/.heartbeat-claim` (this port keeps no `.stride-env-cache`); an older server sends none, so nothing is posted. A 409 `claim_released`, `claim_expired` or `not_claim_holder` gives the fixed text `this task is no longer yours - stop and run the next-task step` once on the next `PostToolUse`; other 409 codes stop the heartbeat with no message, and a notice from an older claim is dropped. `STRIDE_LIVE_REPORTING=0|false|off|no` or a `live_reporting: off` line in `.stride.md` turns it off. Codex runs no `.stride.md` section from a hook, so the heartbeat between a section's commands comes from the agent running each command as its own shell call; `AGENTS.md` and the claiming, completing and workflow skills now say "one shell call per command (each call fires the claim heartbeat)". The heartbeat code is stride's block verbatim but for the manifest path and plugin name. The README documents it, including what Codex cannot promise (hosted tools fire no hook; whether the model acts on the stop message is unverified), the new `SECURITY.md` says what is sent and where (and that the Stop gate still passes the token as a curl argument), both installers print the new registration, and Test Group 45 covers it against a stand-in server, with a parity check against `../stride/hooks/stride-hook.sh` when it sits beside this checkout.
+
 ## [1.46.0] - 2026-12-06
 
 ### Changed

@@ -139,9 +139,15 @@ else
 fi
 echo ""
 echo '       {"hooks":{'
+echo '         "PreToolUse":[{"matcher":"*","hooks":[{'
+echo '           "type":"command","async":false,"timeout":5,'
+echo "           \"command\":\"$INSTALL_DIR/hooks/stride-hook.sh heartbeat\"}]}],"
 echo '         "PostToolUse":[{"matcher":"Bash","hooks":[{'
 echo '           "type":"command","async":false,"timeout":60,'
-echo "           \"command\":\"$INSTALL_DIR/hooks/stride-hook.sh post\"}]}],"
+echo "           \"command\":\"$INSTALL_DIR/hooks/stride-hook.sh post\"}]},"
+echo '           {"matcher":"*","hooks":[{'
+echo '           "type":"command","async":false,"timeout":5,'
+echo "           \"command\":\"$INSTALL_DIR/hooks/stride-hook.sh heartbeat-post\"}]}],"
 echo '         "Stop":[{"hooks":[{'
 echo '           "type":"command","async":false,"timeout":10,'
 echo "           \"command\":\"$INSTALL_DIR/hooks/stride-stop-gate.sh\"}]}]}}"
