@@ -359,6 +359,51 @@ What this runtime cannot promise, as the porting guide asks a port to say:
   working directory holding `.stride.md` — never the event's `.cwd`, because
   that would mean reading stdin.
 
+#### The session signal
+
+While you hold **no** claim, the same two hooks tell Stride the session is
+still working between tasks (a port of stride W3261). The board then shows the
+session as "between tasks" instead of Idle while the agent runs `after_review`
+or `after_goal`, or looks for its next task.
+
+- **When.** On every tool call Codex hooks, at most once a minute, and only
+  while no task is claimed: `.stride/.session-signal-last` holds the time of
+  the last signal, separate from `.stride/.heartbeat-last`. With a claim only
+  the heartbeat above goes out; with none only the session signal.
+- **What.** `POST /api/agent_sessions/signal` with the body
+  `{"session_key":"<64 hex>","agent_name":"<agent>","client":{"plugin":"stride-codex","version":"<v>"}}`,
+  the same headers, token handling and hosts as the heartbeat. `agent_name` is
+  left out when `.stride/.heartbeat-claim` holds none. Stride's `activity`
+  field (`after_review` or `after_goal`) comes from a hook section runner,
+  which Codex does not have, so this port never sends it.
+- **The session key.** `session_key` is the SHA-256, as lowercase hex, of the
+  session id; the raw id never leaves the machine and is never written to
+  disk. Codex gives every command hook `session_id` on its stdin and sets no
+  environment variable for it, and the heartbeat never reads stdin, so the
+  `Bash` pre and post hooks read `session_id` (and nothing else) from their
+  input, hash it, and keep the hash in `.stride/.session-key`. Only ids of 1 to
+  64 characters of `A-Z a-z 0-9 _ . : -` are hashed. A subagent's hooks carry
+  its parent's `session_id`, so a subagent never starts a session of its own.
+  `CLAUDE_SESSION_ID`, when set, wins over the file.
+- **No session id, no signal.** If the session has made no shell call yet, or
+  Codex supplies no usable `session_id`, there is no key and nothing is sent
+  or stamped; the session shows as Idle between tasks, as before.
+- **After a completion.** A successful completion writes its task and claim id
+  to `.stride/.heartbeat-completed`, so the claim record kept for `after_goal`
+  counts as no claim: the next tool call sends a session signal, not a
+  heartbeat whose 409 would hand the agent the stop message. A failed
+  completion writes nothing, and the next claim heartbeats its task again.
+- **Failures.** Logged to `.stride/heartbeat.log` as lines starting `signal`
+  (HTTP status, curl exit and a server error code only, never the key or
+  token). A 404 from an older server is logged once
+  (`.stride/.session-signal-404`). A session signal never writes a stop notice
+  and never prints anything.
+- **Opting out.** The heartbeat's opt-outs (`STRIDE_LIVE_REPORTING` set to
+  `0`, `false`, `off` or `no`, or a `live_reporting: off` line in
+  `.stride.md`) turn the session signal off too.
+- **Two sessions in one project directory** share `.stride/`, so the last shell
+  call's key wins in the file.
+
 #### Attachments in the workflow
 
 The download only helps if the agents look at it, so the workflow hands it on.

@@ -232,7 +232,12 @@ else
   # stride_heartbeat_send, so that function is cut out of G_REST too and
   # pinned on its own below: exactly one invocation, the header on stdin, the
   # protocols limited to http and https, and no redirect following.
-  G_REST=$(awk '/^(download_task_attachments|stride_heartbeat_send)\(\) \{/{f=1} !f; f&&/^\}/{f=0}' "$HOOK_SCRIPT" \
+  #
+  # W3262 adds the third, the session signal (a port of stride W3261), made
+  # only in stride_session_signal_send and pinned the same way.
+  G_REST=$(awk '/^(download_task_attachments|stride_heartbeat_send|stride_session_signal_send)\(\) \{/{f=1} !f; f&&/^\}/{f=0}' "$HOOK_SCRIPT" \
+    | grep -v '^[[:space:]]*#')
+  G_SIG=$(awk '/^stride_session_signal_send\(\) \{/{f=1} f; f&&/^\}/{exit}' "$HOOK_SCRIPT" \
     | grep -v '^[[:space:]]*#')
   G_HB=$(awk '/^stride_heartbeat_send\(\) \{/{f=1} f; f&&/^\}/{exit}' "$HOOK_SCRIPT" \
     | grep -v '^[[:space:]]*#')
@@ -255,7 +260,7 @@ else
   # W3250: the fourth is the heartbeat's User-Agent string, a constant, not a call.
   assert_eq "1h: and in the heartbeat User-Agent constant, not run" "1" \
     "$(printf '%s\n' "$G_REST" | grep -c "^STRIDE_HEARTBEAT_UA='curl/8.0 (stride-heartbeat)'$" || true)"
-  assert_eq "1h: those are the only executable mentions of it outside the download and the heartbeat send" "4" \
+  assert_eq "1h: those are the only executable mentions of it outside the download and the heartbeat and session-signal sends" "4" \
     "$(printf '%s\n' "$G_REST" | grep -c '\bcurl\b' || true)"
   assert_eq "1h: the download function invokes curl exactly twice" "2" \
     "$(printf '%s\n' "$G_DL" | grep -cE "$G_CURL_RUN" || true)"
@@ -263,6 +268,8 @@ else
     "$(printf '%s\n' "$G_DL" | grep -c -- '-H @-' || true) $(printf '%s\n' "$G_DL" | grep -E -- '(^|[[:space:]])(-L|--location)([[:space:]]|$)' | grep -vc '\[ -L ' || true) $(printf '%s\n' "$G_DL" | grep -c -- '-H "Authorization' || true)"
   assert_eq "1h: the heartbeat send invokes curl exactly once, header on stdin, http(s) only, no redirect" "1 1 1 0 0" \
     "$(printf '%s\n' "$G_HB" | grep -cE "(^|[|][[:space:]]*)curl([[:space:]]|$)" || true) $(printf '%s\n' "$G_HB" | grep -c -- '-H @-' || true) $(printf '%s\n' "$G_HB" | grep -c -- "--proto '=http,https'" || true) $(printf '%s\n' "$G_HB" | grep -cE -- '(^|[[:space:]])(-L|--location)([[:space:]]|$)' || true) $(printf '%s\n' "$G_HB" | grep -c -- '-H "Authorization' || true)"
+  assert_eq "1h: the session-signal send invokes curl exactly once, header on stdin, http(s) only, no redirect" "1 1 1 0 0" \
+    "$(printf '%s\n' "$G_SIG" | grep -cE "(^|[|][[:space:]]*)curl([[:space:]]|$)" || true) $(printf '%s\n' "$G_SIG" | grep -c -- '-H @-' || true) $(printf '%s\n' "$G_SIG" | grep -c -- "--proto '=http,https'" || true) $(printf '%s\n' "$G_SIG" | grep -cE -- '(^|[[:space:]])(-L|--location)([[:space:]]|$)' || true) $(printf '%s\n' "$G_SIG" | grep -c -- '-H "Authorization' || true)"
   D=$(g_proj); g_run "$D" "$(g_input 'sess-h' "$G_CMD" "$G_OK")"
   assert_eq "1h: a successful write leaves no temp behind" "0" \
     "$(ls "$D/.stride" 2>/dev/null | grep -c '^loop-state\.' || true)"
@@ -499,8 +506,10 @@ b' "$G_CMD" "$G_OK")"
     "$([ -f "$S" ] && echo present || echo absent)"
   assert_eq "1y: no leftover temps" "0" \
     "$(find "$D/.stride" -maxdepth 1 -name 'loop-state.*' 2>/dev/null | wc -l | tr -d ' ')"
+  # (W3262) .session-key is the session signal's hashed session id, written by
+  # every pre/post call that carries a session_id; it is not loop state.
   assert_eq "1y: and nothing else in .stride/" "1" \
-    "$(find "$D/.stride" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d ' ')"
+    "$(find "$D/.stride" -mindepth 1 -maxdepth 1 ! -name .session-key 2>/dev/null | wc -l | tr -d ' ')"
   # Session A's claim clears session B's record — the record belongs to the
   # checkout, not to whoever wrote it.
   g_run "$D" "$(g_input 'sess-A' "$G_CLAIM" '{"data":{"id":1,"identifier":"W1"}}')"
@@ -10907,6 +10916,9 @@ fi
 echo ""
 echo "=== Test Group 45: W3250 heartbeat while a task is claimed, and the 409 stop message ==="
 
+# (W3262) A session id in the suite's own environment would turn 45c's
+# "no claim record sends nothing" into a session signal.
+unset CLAUDE_SESSION_ID CODEX_SESSION_ID
 G45_DIR="$TMPDIR_TEST/w3250"
 G45_TOKEN="g45_fake_tok_5d1e"
 G45_SRV_PID=""
@@ -11274,6 +11286,347 @@ G45PY
 
   kill "$G45_SRV_PID" 2>/dev/null || :
   wait "$G45_SRV_PID" 2>/dev/null || :
+fi
+
+# ============================================================
+# Test Group 46: W3262 -- the session signal between tasks
+# (a port of stride W3261)
+# ============================================================
+# While no task is claimed, the heartbeat phases post
+# POST /api/agent_sessions/signal at most once a minute, carrying the SHA-256
+# of the session id (never the id), the agent name and the client. The key
+# reaches the heartbeat path through .stride/.session-key, which the
+# stdin-reading Bash pre/post path writes from Codex's `session_id`. Codex has
+# no section runner, so stride's 85c section-runner activity case has no
+# counterpart here, and Codex has no PowerShell twin (stride's 85j). Driven
+# against Group 45's stand-in API.
+echo ""
+echo "=== Test Group 46: W3262 session signal between tasks ==="
+
+unset CLAUDE_SESSION_ID CODEX_SESSION_ID
+G46_DIR="$TMPDIR_TEST/w3262"
+mkdir -p "$G46_DIR"
+
+if ! command -v python3 > /dev/null 2>&1 || ! command -v curl > /dev/null 2>&1 \
+   || ! command -v jq > /dev/null 2>&1 || [ ! -f "${G45_DIR:-/nonexistent}/srv.py" ]; then
+  echo "  SKIP: Group 46: python3, curl, jq or Group 45's stand-in server missing"
+else
+  G45_SRV="$G46_DIR/srv"
+  G45_LOG="$G46_DIR/requests.log"
+  mkdir -p "$G45_SRV/api/tasks/4242" "$G45_SRV/api/agent_sessions"
+  python3 "$G45_DIR/srv.py" "$G45_SRV" "$G46_DIR/port" "$G45_LOG" > /dev/null 2>&1 &
+  G46_SRV_PID=$!
+  for _g46_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ -s "$G46_DIR/port" ] && break
+    sleep 0.25
+  done
+  G45_API="http://127.0.0.1:$(cat "$G46_DIR/port" 2>/dev/null)"
+  G45_ACT="$G45_SRV/api/tasks/4242/activity"
+  G46_SIG="$G45_SRV/api/agent_sessions/signal"
+  G46_SID="sess-46-0b7c"
+  g46_sha() { printf '%s' "$1" | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'; }
+  G46_KEY=$(g46_sha "$G46_SID")
+  G46_CLIENT='"client":{"plugin":"stride-codex","version":"'"$G45_VER"'"}'
+  G46_BODY='{"session_key":"'"$G46_KEY"'",'"$G46_CLIENT"'}'
+  G46_BODY_AGENT='{"session_key":"'"$G46_KEY"'","agent_name":"Claude Opus 5.5",'"$G46_CLIENT"'}'
+
+  g46_reset() { g45_reset; rm -f "$G46_SIG".status "$G46_SIG".sleep "$G46_SIG".body; }
+  # g46_proj <name> -> a project with no claimed task and no session key yet.
+  g46_proj() {
+    local _d
+    _d=$(g45_proj "46-$1")
+    rm -f "$_d/.stride/.heartbeat-claim"
+    printf '%s' "$_d"
+  }
+  # g46_bash_call <project> <phase> [session id] -- a Bash tool call's hook
+  # input, the only path that reads .session_id.
+  g46_bash_call() {
+    jq -nc --arg s "${3:-$G46_SID}" '{session_id:$s,tool_input:{command:"echo hi"}}' \
+      | CODEX_PROJECT_DIR="$1" bash "$HOOK_SCRIPT" "$2" > /dev/null 2>&1
+  }
+  # g46_post_api <project> <response json> -- the PostToolUse of a completion curl.
+  g46_post_api() {
+    jq -nc --arg s "$G46_SID" --arg c "curl -sS -X PATCH $G45_API/api/tasks/4242/complete -d @p.json | tee r.json" \
+      --arg r "$2" '{session_id:$s,tool_input:{command:$c},tool_response:{stdout:$r}}' \
+      | CODEX_PROJECT_DIR="$1" bash "$HOOK_SCRIPT" post > /dev/null 2>&1
+  }
+  g46_sstamp() { printf '%s\n' "$(( $(date +%s) + $2 ))" > "$1/.stride/.session-signal-last"; }
+  g46_paths() { [ -f "$G45_LOG" ] && jq -r .path "$G45_LOG" | sort | uniq -c | awk '{print $2"="$1}' | tr '\n' ' '; }
+  g46_logwait() { # <file> <text>
+    local _i=0
+    while ! grep -qF "$2" "$1" 2>/dev/null && [ "$_i" -lt 40 ]; do sleep 0.1; _i=$((_i + 1)); done
+    cat "$1" 2>/dev/null
+  }
+  g46_has() { [ -f "$1" ] && echo yes || echo no; }
+
+  # --- 46a (matrix row 0): a signal once a minute with no claim ---
+  g46_reset
+  G46_D=$(g46_proj a)
+  g46_bash_call "$G46_D" pre
+  assert_eq "46a: the Bash path leaves the SHA-256 of the session id" "$G46_KEY" \
+    "$(cat "$G46_D/.stride/.session-key" 2>/dev/null)"
+  assert_eq "46a: and the Bash call itself sends nothing" "0" "$(g45_quiet)"
+  g45_run "$G46_D"
+  assert_eq "46a: the hook exits 0 and prints nothing" "0|" "$G45_RC|$G45_OUT"
+  assert_eq "46a: exactly one POST" "1" "$(g45_wait 1)"
+  assert_eq "46a: POST to /api/agent_sessions/signal" "POST /api/agent_sessions/signal" \
+    "$(g45_last '.method + " " + .path')"
+  assert_eq "46a: the exact body" "$G46_BODY" "$(g45_last .body)"
+  assert_eq "46a: the token, JSON and the curl-like agent" \
+    "Bearer $G45_TOKEN|application/json|curl/8.0 (stride-heartbeat)" "$(g45_last '.auth + "|" + .ctype + "|" + .ua')"
+  assert_eq "46a: the session key is 64 lowercase hex" "yes" \
+    "$(g45_last '.body | fromjson | .session_key' | grep -qE '^[0-9a-f]{64}$' && echo yes || echo no)"
+  assert_eq "46a: no task heartbeat stamp is written" "no" "$(g46_has "$G46_D/.stride/.heartbeat-last")"
+  g45_run "$G46_D"; g45_run "$G46_D" heartbeat-post
+  assert_eq "46a: nothing more within 60 seconds" "1" "$(g45_quiet)"
+  g46_sstamp "$G46_D" -60; g45_run "$G46_D"
+  assert_eq "46a: exactly 60 seconds is not over 60" "1" "$(g45_quiet)"
+  g46_sstamp "$G46_D" -61; g45_run "$G46_D"
+  assert_eq "46a: over 60 seconds sends again" "2" "$(g45_wait 2)"
+  assert_eq "46a: the raw session id is never sent" "no" \
+    "$(grep -qF "$G46_SID" "$G45_LOG" && echo yes || echo no)"
+  assert_eq "46a: nor stored under .stride/" "no" \
+    "$(cat "$G46_D/.stride/"* "$G46_D/.stride/".* 2>/dev/null | grep -qF "$G46_SID" && echo yes || echo no)"
+  # The agent name comes from a claim record that names no claim.
+  g46_reset; rm -f "$G46_D/.stride/.session-signal-last"
+  printf "AGENT_NAME='Claude Opus 5.5'\n" > "$G46_D/.stride/.heartbeat-claim"
+  g45_run "$G46_D"
+  assert_eq "46a: a record with no claim still sends the signal, with its agent" "$G46_BODY_AGENT" \
+    "$(g45_wait 1 > /dev/null; g45_last .body)"
+
+  # --- 46b (matrix row 1): claim present means no signal ---
+  g46_reset
+  G46_D=$(g45_proj 46-b); g46_bash_call "$G46_D" pre; g45_stamp "$G46_D" -61
+  g45_run "$G46_D"
+  assert_eq "46b: a claimed task gets its heartbeat and no signal" "/api/tasks/4242/activity=1 " \
+    "$(g45_wait 1 > /dev/null; sleep 0.5; g46_paths)"
+  assert_eq "46b: with the body it always had" "$G45_BODY" "$(g45_last .body)"
+  g46_reset; g45_stamp "$G46_D" -30
+  g45_run "$G46_D"
+  assert_eq "46b: no heartbeat due and a claim held sends nothing" "0" "$(g45_quiet)"
+
+  # --- 46c: a completion kept for after_goal, and no activity in Codex ---
+  g46_reset
+  G46_D=$(g46_proj c); g46_bash_call "$G46_D" pre
+  HOOK_NAME=after_goal g45_run "$G46_D"
+  assert_eq "46c: an inherited HOOK_NAME never names an activity" "false" \
+    "$(g45_wait 1 > /dev/null; g45_last '.body | fromjson | has("activity")')"
+  g46_reset
+  G46_D=$(g45_proj 46-c2); g46_sstamp "$G46_D" -61; g45_stamp "$G46_D" -61
+  g46_post_api "$G46_D" \
+    "$(jq -nc '{data:{id:4242,identifier:"W9001",needs_review:false,parent_id:11},hooks:[{name:"after_doing"},{name:"before_review"},{name:"after_goal",env:{GOAL_ID:"11"}}]}')"
+  assert_eq "46c: the completion records its claim as completed" "4242:777" \
+    "$(cat "$G46_D/.stride/.heartbeat-completed" 2>/dev/null)"
+  assert_eq "46c: and sends nothing itself" "0" "$(g45_quiet)"
+  g45_run "$G46_D"
+  assert_eq "46c: the next tool call sends a signal and no task heartbeat" \
+    "/api/agent_sessions/signal=1 " "$(g45_wait 1 > /dev/null; sleep 0.5; g46_paths)"
+  assert_eq "46c: with the agent and no activity" "$G46_BODY_AGENT" "$(g45_last .body)"
+
+  # --- 46d (matrix row 3): each opt-out sends nothing ---
+  g46_reset
+  G46_D=$(g46_proj d); g46_bash_call "$G46_D" pre
+  for _g46_v in 0 off FALSE no; do
+    STRIDE_LIVE_REPORTING="$_g46_v" g45_run "$G46_D"
+    assert_eq "46d: STRIDE_LIVE_REPORTING=$_g46_v sends no signal and stamps nothing" "0|no" \
+      "$(g45_quiet)|$(g46_has "$G46_D/.stride/.session-signal-last")"
+  done
+  printf 'live_reporting: off\n\n## before_doing\n```bash\n```\n' > "$G46_D/.stride.md"
+  g45_run "$G46_D"
+  assert_eq "46d: a live_reporting: off line sends no signal" "0|no" \
+    "$(g45_quiet)|$(g46_has "$G46_D/.stride/.session-signal-last")"
+  G46_D=$(g46_proj d2); g46_bash_call "$G46_D" pre; rm -f "$G46_D/.stride_auth.md"
+  g45_run "$G46_D"
+  assert_eq "46d: no .stride_auth.md sends nothing" "0" "$(g45_quiet)"
+  G46_D=$(g46_proj d3); g46_bash_call "$G46_D" pre
+  printf -- '- **API URL:** `http://stride.example.invalid`\n- **API Token:** `%s`\n' "$G45_TOKEN" > "$G46_D/.stride_auth.md"
+  g45_run "$G46_D"
+  assert_eq "46d: plain http off loopback sends nothing" "0|no" \
+    "$(g45_quiet)|$(g46_has "$G46_D/.stride/.session-signal-last")"
+
+  # --- 46e (matrix row 2): a hanging server never slows the tool call ---
+  g46_reset
+  G46_D=$(g46_proj e); g46_bash_call "$G46_D" pre; echo 5 > "$G46_SIG.sleep"
+  g45_run "$G46_D"
+  assert_eq "46e: exit 0 and under 1.5 s ($G45_MS ms)" "0|yes" "$G45_RC|$([ "$G45_MS" -lt 1500 ] && echo yes || echo no)"
+  assert_contains "46e: the timeout is logged" "signal http=000 curl_exit=28" \
+    "$(g46_logwait "$G46_D/.stride/heartbeat.log" curl_exit=28)"
+  rm -f "$G46_SIG.sleep"
+
+  # --- 46f (matrix row 2): a 404 from an older server is logged once ---
+  g46_reset
+  G46_D=$(g46_proj f); g46_bash_call "$G46_D" pre
+  echo 404 > "$G46_SIG.status"; printf '{"error":"not_found"}' > "$G46_SIG.body"
+  g45_run "$G46_D"; g45_wait 1 > /dev/null; sleep 0.3
+  assert_eq "46f: a 404 exits 0 and prints nothing" "0|" "$G45_RC|$G45_OUT"
+  rm -f "$G46_D/.stride/.session-signal-last"
+  g45_run "$G46_D"; g45_wait 2 > /dev/null; sleep 0.3
+  assert_eq "46f: two signals, one 404 line" "2|1" \
+    "$(g45_count)|$(grep -c 'signal http=404' "$G46_D/.stride/heartbeat.log")"
+  rm -f "$G46_SIG.status" "$G46_SIG.body" "$G46_D/.stride/.session-signal-last"
+  g45_run "$G46_D"; g45_wait 3 > /dev/null; sleep 0.3
+  assert_eq "46f: a 202 clears the logged-once marker" "no" "$(g46_has "$G46_D/.stride/.session-signal-404")"
+
+  # --- 46g: 429s are logged and never fatal ---
+  for _g46_c in too_many_sessions rate_limited; do
+    g46_reset
+    G46_D=$(g46_proj "g-$_g46_c"); g46_bash_call "$G46_D" pre
+    echo 429 > "$G46_SIG.status"; printf '{"error":"%s"}' "$_g46_c" > "$G46_SIG.body"
+    g45_run "$G46_D"
+    assert_eq "46g: a 429 $_g46_c exits 0 and prints nothing" "0|" "$G45_RC|$G45_OUT"
+    assert_contains "46g: and is logged with its code" "signal http=429 curl_exit=0 error=$_g46_c" \
+      "$(g46_logwait "$G46_D/.stride/heartbeat.log" "error=$_g46_c")"
+    g45_run "$G46_D" heartbeat-post
+    assert_eq "46g: no stop notice or stop message" "no|" \
+      "$(g46_has "$G46_D/.stride/.heartbeat-notice")|$G45_OUT"
+  done
+  rm -f "$G46_SIG.status" "$G46_SIG.body"
+
+  # --- 46h (matrix row 5): the heartbeat path still never reads stdin ---
+  g46_reset
+  G46_D=$(g46_proj h)
+  g45_run "$G46_D" heartbeat '{"session_id":"stdin-only-id","tool_input":{"command":"curl -H \"Authorization: Bearer leaked_tok_46\" x"}}'
+  assert_eq "46h: a session id offered on the heartbeat's stdin is never read" "0|no" \
+    "$(g45_quiet)|$(g46_has "$G46_D/.stride/.session-key")"
+  mkfifo "$G46_DIR/fifo"
+  ( sleep 4; : ) > "$G46_DIR/fifo" &
+  _g46_w=$!
+  g46_bash_call "$G46_D" pre
+  _g46_t0=$(g45_now_ms)
+  CODEX_PROJECT_DIR="$G46_D" bash "$HOOK_SCRIPT" heartbeat < "$G46_DIR/fifo" > /dev/null 2>&1
+  _g46_ms=$(( $(g45_now_ms) - _g46_t0 ))
+  kill "$_g46_w" 2>/dev/null; wait "$_g46_w" 2>/dev/null; rm -f "$G46_DIR/fifo"
+  assert_eq "46h: a stdin that never closes does not hold the signal ($_g46_ms ms)" "yes|1" \
+    "$([ "$_g46_ms" -lt 1500 ] && echo yes || echo no)|$(g45_wait 1)"
+  assert_eq "46h: the session-signal functions sit inside the never-reads-stdin block" "yes" \
+    "$(sed -n '/^# --- (W3250) Heartbeat-only path/,/^if \[ "\$PHASE" = "heartbeat" \]/p' "$HOOK_SCRIPT" \
+      | grep -cE '^(stride_session_key|stride_session_signal_send|stride_session_signal_body)\(\)' | awk '{print ($1==3)?"yes":"no"}')"
+
+  # --- 46i (matrix row 4): a completed task kept for after_goal sends a signal, no stop message ---
+  g46_reset
+  G46_D=$(g45_proj 46-i); g46_bash_call "$G46_D" pre
+  echo 409 > "$G45_ACT.status"; printf '{"error":"claim_released"}' > "$G45_ACT.body"
+  printf '4242:777\n' > "$G46_D/.stride/.heartbeat-completed"
+  g45_stamp "$G46_D" -61
+  g45_run "$G46_D"
+  g45_run "$G46_D" heartbeat-post
+  assert_eq "46i: a completed claim gets a signal, not a heartbeat" "/api/agent_sessions/signal=1 " \
+    "$(g45_wait 1 > /dev/null; sleep 0.5; g46_paths)"
+  assert_eq "46i: no stop notice and no stop message" "no|" \
+    "$(g46_has "$G46_D/.stride/.heartbeat-notice")|$G45_OUT"
+  # A failed completion records nothing.
+  G46_D2=$(g45_proj 46-i2)
+  g46_post_api "$G46_D2" '{"error":"validation_failed","errors":{"reviewer_result":["is invalid"]}}'
+  assert_eq "46i: a 422 completion leaves no completed marker" "no" "$(g46_has "$G46_D2/.stride/.heartbeat-completed")"
+  # The next claim brings the task heartbeat back.
+  g46_reset
+  printf "TASK_ID='4242'\nTASK_CLAIM_ID='778'\nAGENT_NAME='Claude Opus 5.5'\n" > "$G46_D/.stride/.heartbeat-claim"
+  rm -f "$G46_D/.stride/.heartbeat-last"
+  g45_run "$G46_D"
+  assert_eq "46i: a new claim id heartbeats its task again" "/api/tasks/4242/activity=1 " \
+    "$(g45_wait 1 > /dev/null; sleep 0.5; g46_paths)"
+
+  # --- 46k (matrix row 5): where the session key comes from ---
+  g46_reset
+  G46_D=$(g46_proj k)
+  CLAUDE_SESSION_ID="$G46_SID" g45_run "$G46_D"
+  assert_eq "46k: with no key file, CLAUDE_SESSION_ID is hashed" "$G46_KEY" \
+    "$(g45_wait 1 > /dev/null; g45_last '.body | fromjson | .session_key')"
+  g46_reset; rm -f "$G46_D/.stride/.session-signal-last"
+  g45_run "$G46_D"
+  assert_eq "46k: with neither, nothing is sent and nothing stamped" "0|no" \
+    "$(g45_quiet)|$(g46_has "$G46_D/.stride/.session-signal-last")"
+  for _g46_bad in 'has space' 'semi;colon' "$(printf 'x%.0s' $(seq 1 65))"; do
+    g46_bash_call "$G46_D" pre "$_g46_bad"
+    CLAUDE_SESSION_ID="$_g46_bad" g45_run "$G46_D"
+    assert_eq "46k: an unsafe or over-long id gives no key and no signal" "0|no" \
+      "$(g45_quiet)|$(g46_has "$G46_D/.stride/.session-key")"
+  done
+  jq -nc '{tool_input:{command:"echo hi"}}' | CODEX_SESSION_ID="$G46_SID" CODEX_PROJECT_DIR="$G46_D" bash "$HOOK_SCRIPT" pre > /dev/null 2>&1
+  assert_eq "46k: with no session_id in the input, CODEX_SESSION_ID is hashed" "$G46_KEY" \
+    "$(cat "$G46_D/.stride/.session-key" 2>/dev/null)"
+  echo 'not-a-key' > "$G46_D/.stride/.session-key"
+  g45_run "$G46_D"
+  assert_eq "46k: a garbage key file sends nothing" "0" "$(g45_quiet)"
+  jq -nc --arg s "$G46_SID" '{session_id:$s,agent_id:"sub-agent-1",agent_type:"explorer",tool_input:{command:"echo hi"}}' \
+    | CODEX_PROJECT_DIR="$G46_D" bash "$HOOK_SCRIPT" pre > /dev/null 2>&1
+  assert_eq "46k: a subagent's tool call keeps its parent's key" "$G46_KEY" "$(cat "$G46_D/.stride/.session-key")"
+  CLAUDE_SESSION_ID="other-session-2" g45_run "$G46_D"
+  assert_eq "46k: a process's own CLAUDE_SESSION_ID wins over the shared file" \
+    "$(g46_sha other-session-2)" "$(g45_wait 1 > /dev/null; g45_last '.body | fromjson | .session_key')"
+  g46_reset; G46_D=$(g46_proj k2)
+  g46_bash_call "$G46_D" post
+  assert_eq "46k: the post phase writes the key too, and prints nothing" "$G46_KEY|" \
+    "$(cat "$G46_D/.stride/.session-key" 2>/dev/null)|$(jq -nc --arg s "$G46_SID" '{session_id:$s,tool_input:{command:"echo hi"}}' | CODEX_PROJECT_DIR="$G46_D" bash "$HOOK_SCRIPT" post 2>/dev/null)"
+
+  # --- 46l: Pull the Rug -- the token revoked between tasks ---
+  for _g46_s in 401 403; do
+    g46_reset
+    G46_D=$(g46_proj "l-$_g46_s"); g46_bash_call "$G46_D" pre
+    echo "$_g46_s" > "$G46_SIG.status"; printf '{"error":"unauthorized"}' > "$G46_SIG.body"
+    g45_run "$G46_D"
+    assert_contains "46l: a $_g46_s is logged and never fatal" "signal http=$_g46_s" \
+      "$(g46_logwait "$G46_D/.stride/heartbeat.log" "http=$_g46_s")"
+    assert_eq "46l: the hook still exits 0 quietly" "0|" "$G45_RC|$G45_OUT"
+  done
+  rm -f "$G46_SIG.status" "$G46_SIG.body"
+
+  # --- 46m (matrix row 6): the request bytes match the stride reference ---
+  G46_REF="$PORT_ROOT/../stride/hooks/stride-hook.sh"
+  if [ -f "$G46_REF" ]; then
+    g46_reset
+    G46_D=$(g46_proj m); g46_bash_call "$G46_D" pre
+    printf "AGENT_NAME='Claude Opus 5.5'\n" > "$G46_D/.stride/.heartbeat-claim"
+    printf "AGENT_NAME='Claude Opus 5.5'\n" > "$G46_D/.stride-env-cache"
+    g45_run "$G46_D"; g45_wait 1 > /dev/null
+    G46_A=$(tail -n 1 "$G45_LOG")
+    g46_reset; rm -f "$G46_D/.stride/.session-signal-last"
+    (unset CLAUDE_SESSION_ID; CLAUDE_PROJECT_DIR="$G46_D" bash "$G46_REF" heartbeat < /dev/null > /dev/null 2>&1); g45_wait 1 > /dev/null
+    G46_B=$(tail -n 1 "$G45_LOG")
+    g46_norm() { printf '%s' "$1" | jq -r '[.method, .path, .ctype, .ua, .auth, (.body | sub(",\"client\":\\{[^}]*\\}"; ""))] | join("|")'; }
+    assert_eq "46m: the session-signal bytes match stride's for the same inputs (client aside)" \
+      "$(g46_norm "$G46_B")" "$(g46_norm "$G46_A")"
+    assert_eq "46m: and are the expected request" \
+      "POST|/api/agent_sessions/signal|application/json|curl/8.0 (stride-heartbeat)|Bearer $G45_TOKEN|{\"session_key\":\"$G46_KEY\",\"agent_name\":\"Claude Opus 5.5\"}" \
+      "$(g46_norm "$G46_A")"
+    assert_eq "46m: each names its own client.plugin" "stride stride-codex" \
+      "$(printf '%s' "$G46_B" | jq -r '.body | fromjson | .client.plugin') $(printf '%s' "$G46_A" | jq -r '.body | fromjson | .client.plugin')"
+  else
+    echo "  SKIP: 46m: ../stride/hooks/stride-hook.sh is not beside this checkout"
+  fi
+
+  # --- 46n: the docs ---
+  assert_eq "46n: the README names the signal path, the key file and the completed marker" "3" \
+    "$(for _g46_t in '/api/agent_sessions/signal' '.stride/.session-key' '.stride/.heartbeat-completed'; do
+         grep -qF -- "$_g46_t" "$PORT_ROOT/README.md" && echo y; done | wc -l | tr -d ' ')"
+  assert_contains "46n: SECURITY.md says only the SHA-256 of the session id leaves" "SHA-256 of the session id" \
+    "$(cat "$PORT_ROOT/SECURITY.md" 2>/dev/null)"
+  assert_eq "46n: the CHANGELOG between [Unreleased] and [1.47.0] names W3262 with stride W3261" "1" \
+    "$(awk '/^## \[Unreleased\]/{f=1; next} f && /^## \[1\.47\.0\]/{exit} f' "$PORT_ROOT/CHANGELOG.md" | grep -c 'W3262.*W3261')"
+  assert_contains "46n: hooks.json's _comment records where Codex's session_id comes from" "session_id" \
+    "$(jq -r '._comment' "$HOOKS_JSON")"
+
+  # --- 46o: break-it -- without the completed-marker check the 409 stop message comes back ---
+  G46_BROKEN="$G46_DIR/broken-hook.sh"
+  sed 's/^          \[ "\$_done" = "\$_tid:\$_cid" \] && _claimed=false$/          :/' "$HOOK_SCRIPT" > "$G46_BROKEN"
+  g46_reset
+  G46_D=$(g45_proj 46-o)
+  echo 409 > "$G45_ACT.status"; printf '{"error":"claim_released"}' > "$G45_ACT.body"
+  printf '4242:777\n' > "$G46_D/.stride/.heartbeat-completed"
+  g45_stamp "$G46_D" -61
+  if cmp -s "$G46_BROKEN" "$HOOK_SCRIPT"; then
+    G46_OUT=UNCHANGED
+  else
+    CODEX_PROJECT_DIR="$G46_D" bash "$G46_BROKEN" heartbeat < /dev/null > /dev/null 2>&1
+    g45_wait 1 > /dev/null; sleep 0.5
+    G46_OUT=$(CODEX_PROJECT_DIR="$G46_D" bash "$G46_BROKEN" heartbeat-post < /dev/null 2>/dev/null)
+  fi
+  assert_eq "46o: break-it -- with the completed-marker check removed, the stop message is printed" \
+    "$G45_STOP_JSON" "$G46_OUT"
+  rm -f "$G45_ACT.status" "$G45_ACT.body"
+
+  kill "$G46_SRV_PID" 2>/dev/null || :
+  wait "$G46_SRV_PID" 2>/dev/null || :
 fi
 echo ""
 echo "============================================================"

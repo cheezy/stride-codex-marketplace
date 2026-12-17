@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.48.0] - 2026-12-17
+
+### Added
+
+- **The session signal between tasks** (W3262, a port of stride W3261). While no task is claimed, the `heartbeat` and `heartbeat-post` phases post `POST /api/agent_sessions/signal` at most once a minute (`.stride/.session-signal-last`, separate from the heartbeat's stamp), with the body `{"session_key":"<64 hex>","agent_name":"<agent>","client":{"plugin":"stride-codex","version":"<v>"}}`, so the board shows the session as between tasks instead of Idle. `session_key` is the SHA-256 of the session id; the raw id is never sent or stored. Codex gives every command hook `session_id` on stdin and no environment variable, so the `Bash` pre and post hooks hash it into `.stride/.session-key`, which the heartbeat phases (which still never read stdin) read; `CLAUDE_SESSION_ID` wins when set, and a subagent keeps its parent's key. With no session id nothing is sent. A successful completion records its claim in `.stride/.heartbeat-completed`, so the claim record kept for `after_goal` counts as no claim and sends a signal rather than a heartbeat whose 409 would print the stop message; a 422 writes nothing. Codex has no section runner, so the signal never carries stride's `activity`. The same opt-outs, hosts, 2-second never-fatal background post and `.stride/heartbeat.log` apply; a 404 is logged once. The heartbeat block is resynced to stride's W3261 block verbatim but for the manifest path and plugin name. README and SECURITY.md describe it, `hooks/hooks.json`'s `_comment` records where Codex's `session_id` comes from (no registration changes), and Test Group 46 covers it against the stand-in server, with a byte check against `../stride/hooks/stride-hook.sh` when it sits beside this checkout.
+
 ## [1.47.0] - 2026-12-16
 
 ### Added

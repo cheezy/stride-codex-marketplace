@@ -36,7 +36,7 @@ codex plugin uninstall stride-codex    # Remove a plugin
 
 | Plugin | Version | Description |
 | --- | --- | --- |
-| [stride-codex](plugins/stride-codex) | 1.47.0 | Task lifecycle skills and custom agents for Stride kanban — Codex CLI edition. |
+| [stride-codex](plugins/stride-codex) | 1.48.0 | Task lifecycle skills and custom agents for Stride kanban — Codex CLI edition. |
 | [stride-codex-exploratory-testing](plugins/stride-codex-exploratory-testing) | 0.4.3 | Exploratory-testing skills and custom agents for Stride kanban — Codex CLI edition. |
 | [stride-codex-security-review](plugins/stride-codex-security-review) | 0.2.1 | AI-powered security-review skills and custom agents for Stride kanban — Codex CLI edition. |
 | [stride-codex-ideation](plugins/stride-codex-ideation) | 0.4.0 | Ideation skills and custom agents for Stride kanban — Codex CLI edition. |
@@ -60,7 +60,9 @@ long-polls the Ready queue when the server supports it
 (`STRIDE_WAIT_LONG_POLL_S`, default 50 seconds, 0 turns it off). Since 1.46.0
 a task that needs no review sends no diff to the server. Since 1.47.0 a
 claimed task sends a heartbeat, and the agent is told to stop when the claim is
-gone (`STRIDE_LIVE_REPORTING=0` turns it off). Install it with:
+gone (`STRIDE_LIVE_REPORTING=0` turns it off). Since 1.48.0 a session with
+no claimed task sends a session signal, so the board shows it between tasks
+rather than Idle; only the SHA-256 of the session id is sent. Install it with:
 
 ```bash
 codex plugin install stride-codex

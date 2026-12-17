@@ -56,6 +56,30 @@ call Codex hooks) and `heartbeat-post` (after it) post at most once a minute.
   `live_reporting: off` line in `.stride.md` outside a code fence, sends
   nothing.
 
+## The session signal
+
+While no task is claimed, the same `heartbeat` and `heartbeat-post` phases post
+a session signal at most once a minute (W3262, a port of stride W3261).
+
+- **Request:** `POST /api/agent_sessions/signal` with the heartbeat's headers,
+  hosts, token handling and limits, and the body
+  `{"session_key":"<64 hex>","agent_name":"<agent>","client":{"plugin":"stride-codex","version":"<v>"}}`.
+- **Only the SHA-256 of the session id leaves the machine.** `session_key` is
+  the lowercase hex SHA-256 of Codex's `session_id`; the raw id is never sent
+  and never written to disk. The `Bash` pre and post hooks read `session_id`
+  and nothing else from their input (which also carries the tool input, so
+  possibly a token); the heartbeat phases still never read stdin.
+- **Never sent:** the raw session id, the tool input, hook output, task text,
+  file contents or diffs.
+- **Local files:** `.stride/.session-key` (the hash only),
+  `.stride/.heartbeat-completed` (the task id and claim id of the last
+  successful completion), `.stride/.session-signal-last` (a timestamp) and
+  `.stride/.session-signal-404`. Log lines start `signal` and carry fixed
+  fields only; never the key, the token, a header or a response body.
+- **What reaches the model:** nothing. A session signal never prints and never
+  writes a stop notice.
+- **Opt-out:** the heartbeat's opt-outs turn it off too.
+
 ## Other network calls
 
 - **Attachment download** (on a successful claim): the files the claimed task

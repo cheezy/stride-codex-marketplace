@@ -1,11 +1,6 @@
 {
   "name": "stride-codex",
-  "version": "1.47.0",
+  "version": "1.48.0",
   "description": "Task lifecycle skills and custom agents for Stride kanban \u2014 Codex CLI edition.",
-  "author": {
-    "name": "Jeff Morgan",
-    "email": "cheezy@letstango.ca",
-    "url": "https://github.com/cheezy"
-  },
   "skills": "./skills/"
 }
