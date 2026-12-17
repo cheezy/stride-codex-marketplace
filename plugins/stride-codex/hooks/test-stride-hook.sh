@@ -506,10 +506,9 @@ b' "$G_CMD" "$G_OK")"
     "$([ -f "$S" ] && echo present || echo absent)"
   assert_eq "1y: no leftover temps" "0" \
     "$(find "$D/.stride" -maxdepth 1 -name 'loop-state.*' 2>/dev/null | wc -l | tr -d ' ')"
-  # (W3262) .session-key is the session signal's hashed session id, written by
-  # every pre/post call that carries a session_id; it is not loop state.
+  # (W3262) No .stride.md here, so no .session-key is written either.
   assert_eq "1y: and nothing else in .stride/" "1" \
-    "$(find "$D/.stride" -mindepth 1 -maxdepth 1 ! -name .session-key 2>/dev/null | wc -l | tr -d ' ')"
+    "$(find "$D/.stride" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d ' ')"
   # Session A's claim clears session B's record — the record belongs to the
   # checkout, not to whoever wrote it.
   g_run "$D" "$(g_input 'sess-A' "$G_CLAIM" '{"data":{"id":1,"identifier":"W1"}}')"
@@ -11554,6 +11553,10 @@ else
   CLAUDE_SESSION_ID="other-session-2" g45_run "$G46_D"
   assert_eq "46k: a process's own CLAUDE_SESSION_ID wins over the shared file" \
     "$(g46_sha other-session-2)" "$(g45_wait 1 > /dev/null; g45_last '.body | fromjson | .session_key')"
+  G46_D=$(g46_proj k3); rm -rf "$G46_D/.stride" "$G46_D/.stride.md"
+  g46_bash_call "$G46_D" pre; g46_bash_call "$G46_D" post
+  assert_eq "46k: outside a Stride project (no .stride.md) a shell call leaves no .stride/" "no" \
+    "$([ -e "$G46_D/.stride" ] && echo yes || echo no)"
   g46_reset; G46_D=$(g46_proj k2)
   g46_bash_call "$G46_D" post
   assert_eq "46k: the post phase writes the key too, and prints nothing" "$G46_KEY|" \

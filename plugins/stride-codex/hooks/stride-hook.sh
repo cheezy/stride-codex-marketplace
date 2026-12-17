@@ -706,6 +706,9 @@ CLAIM_STATE_FILE="$PROJECT_DIR/.stride/.claim-state.json"
 # silent: nothing reaches stdout (property 1).
 write_session_key() {
   local _sid="" _key _file="$PROJECT_DIR/.stride/.session-key" _old="" _tmp
+  # Only a Stride project: the heartbeat path needs .stride.md anyway, and a
+  # shell call in any other repository must not leave a .stride/ behind.
+  [ -f "$PROJECT_DIR/.stride.md" ] || return 0
   # Never write through a symlinked .stride/ or key file (as the loop state).
   [ -L "$PROJECT_DIR/.stride" ] || [ -L "$_file" ] && return 0
   _sid=$(printf '%s' "$INPUT" | jq -r '.session_id // empty' 2>/dev/null || echo "")

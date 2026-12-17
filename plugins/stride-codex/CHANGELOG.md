@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.48.1] - 2026-12-17
+
+### Fixed
+
+- **No `.stride/` outside a Stride project** (W3262). 1.48.0 wrote `.stride/.session-key` on every `Bash` hook call, so a shell call in a repository with no `.stride.md` left an untracked `.stride/` behind. The key is now written only when the project root holds `.stride.md`, which the session signal needs anyway; Test Group 46k covers it.
+
 ## [1.48.0] - 2026-12-17
 
 ### Added
