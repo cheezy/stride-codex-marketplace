@@ -197,12 +197,18 @@ else {
 }
 Write-Host ""
 Write-Host '       {"hooks":{'
-Write-Host '         "PreToolUse":[{"matcher":"*","hooks":[{'
+Write-Host '         "PreToolUse":[{"matcher":"Agent","hooks":[{'
+Write-Host '           "type":"command","async":false,"timeout":5,'
+Write-Host ("           ""command"":""{0}/hooks/stride-hook.sh agent-step""}}]}}," -f ($InstallDir -replace '\\','/'))
+Write-Host '           {"matcher":"*","hooks":[{'
 Write-Host '           "type":"command","async":false,"timeout":5,'
 Write-Host ("           ""command"":""{0}/hooks/stride-hook.sh heartbeat""}}]}}]," -f ($InstallDir -replace '\\','/'))
 Write-Host '         "PostToolUse":[{"matcher":"Bash","hooks":[{'
 Write-Host '           "type":"command","async":false,"timeout":60,'
 Write-Host ("           ""command"":""{0}/hooks/stride-hook.sh post""}}]}}," -f ($InstallDir -replace '\\','/'))
+Write-Host '           {"matcher":"Agent","hooks":[{'
+Write-Host '           "type":"command","async":false,"timeout":5,'
+Write-Host ("           ""command"":""{0}/hooks/stride-hook.sh agent-step-post""}}]}}," -f ($InstallDir -replace '\\','/'))
 Write-Host '           {"matcher":"*","hooks":[{'
 Write-Host '           "type":"command","async":false,"timeout":5,'
 Write-Host ("           ""command"":""{0}/hooks/stride-hook.sh heartbeat-post""}}]}}]," -f ($InstallDir -replace '\\','/'))

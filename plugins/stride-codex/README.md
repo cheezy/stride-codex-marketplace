@@ -252,12 +252,15 @@ The `stride-creating-tasks`, `stride-enriching-tasks`, and `stride-workflow` ski
 
 ### The Stride hook surface
 
-`hooks/hooks.json` registers **five** handlers: a `PreToolUse` handler on the
+`hooks/hooks.json` registers **seven** handlers: a `PreToolUse` handler on the
 `Bash` matcher running `hooks/stride-hook.sh pre` (the stdout-preservation
 guard), a `PostToolUse` handler on the `Bash` matcher running
-`hooks/stride-hook.sh post`, a `PreToolUse` and a `PostToolUse` handler on
-every tool (`*`) running `hooks/stride-hook.sh heartbeat` and
-`heartbeat-post` (see [The heartbeat](#the-heartbeat)), and a `Stop` handler
+`hooks/stride-hook.sh post`, a `PreToolUse` and a `PostToolUse` handler on the
+`Agent` matcher (Codex's `spawn_agent`) running `hooks/stride-hook.sh
+agent-step` and `agent-step-post` (see [The step events](#the-step-events)), a
+`PreToolUse` and a `PostToolUse` handler on every tool (`*`) running
+`hooks/stride-hook.sh heartbeat` and `heartbeat-post` (see
+[The heartbeat](#the-heartbeat)), and a `Stop` handler
 running `hooks/stride-stop-gate.sh`. Codex discovers a plugin-bundled
 `hooks/hooks.json` by default, alongside `~/.codex/hooks.json`,
 `<repo>/.codex/hooks.json` and the `config.toml` `[hooks]` tables.
@@ -404,6 +407,78 @@ or `after_goal`, or looks for its next task.
 - **Two sessions in one project directory** share `.stride/`, so the last shell
   call's key wins in the file.
 
+#### The step events
+
+While you hold a claim, the hooks also tell Stride which workflow step the agent
+is in, so its live card on `/agents` shows the current step and the time in it
+(W3331, a port of stride W3273 and W3274).
+
+- **When.** Three moments:
+  - **Claim.** After a claim whose response carries a `claim_id`, the `Bash`
+    post hook sends `{"step":"claim","state":"finished"}` in the background.
+  - **Complete.** Just before a completion call runs, once the `Bash` pre
+    hook's guard has passed it, the pre hook sends
+    `{"step":"complete","state":"started"}` and one
+    `{"step":…,"state":"skipped"}` event for each `workflow_steps` entry with
+    `dispatched: false` among `explorer`, `planner`, `implementation` and
+    `reviewer`, in one request, in the foreground (at most 2 seconds) so it
+    lands while the claim is still held. Each skipped event carries its
+    `reason_code` when it is one of the six codes and its `reason` cut to 200
+    code points.
+  - **A subagent spawn.** Codex's hooks documentation says its `spawn_agent`
+    tool also matches `Agent`, so `hooks/hooks.json` runs `agent-step` before
+    and `agent-step-post` after every spawn. A spawn of `task-explorer` or
+    `task-reviewer` (or `stride:task-explorer`, `stride:task-reviewer` or
+    `Plan`) sends `{"step":"explorer"|"planner"|"reviewer","state":"started"}`
+    before it runs and `{…,"state":"finished","duration_ms":N}` after it
+    returns. Any other agent, or no claim, sends nothing. This port's planner
+    is an inline outline, so a planner event goes out only when a `Plan` agent
+    is spawned.
+- **What.** `POST /api/tasks/<id>/activity` with the heartbeat's headers, token
+  handling and hosts, and the body
+  `{"claim_id":<n>,"events":[…],"client":{"plugin":"stride-codex","version":"<v>"}}`;
+  no `agent_name`. The body reaches `curl` from a 0600
+  `.stride/.heartbeat-body.*` file, never its argument list.
+- **Which task.** The task and claim id come from `.stride/.heartbeat-claim`.
+  The documented completion URL carries its task id in a shell variable
+  (`$TASK_ID`), so for that variable the id is read from that record; a literal
+  numeric id in the URL must match it, and any other segment (another task's
+  identifier, another variable) sends nothing.
+- **Where the skipped steps come from.** The hook cannot read a body built by
+  `jq` inside the command, so it reads `workflow_steps` from
+  `.stride/.outcomes-<IDENTIFIER>.json` (else `.outcomes-<id>.json`), the file
+  the completing skill merges into the body. A missing or symlinked file sends
+  `complete started` alone.
+- **Hook steps are never sent.** `before_doing`, `after_doing`,
+  `before_review` and `after_review` are never sent, even as skipped: the
+  server refuses a whole request holding one with `422`.
+- **What is read from a spawn.** Only the agent type (`tool_input.agent_type`,
+  else `tool_input.subagent_type`) and `tool_use_id`, each checked against a
+  fixed charset inside `jq`. The message, items and any prompt are never read
+  into the script, written or sent, and `tool_use_id` is only a local file key.
+- **Once each.** Each step is sent once per claim
+  (`.stride/.step-sent.<task>.<claim>.<step>`, created atomically); each spawn
+  once per `tool_use_id`, so parallel spawns and a second review round each
+  report. A spawn's start time sits in `.stride/.agent-step.*` until its
+  finished event takes it; a spawn whose PostToolUse never fires leaves its
+  stamp, which the next claim removes.
+- **Never in the way.** Every step post is bounded at 2 seconds, never fails or
+  blocks a tool call, and prints nothing. Failures go to
+  `.stride/heartbeat.log` as lines tagged `step=<name>`; a `409` stops the
+  pair as the heartbeat's does.
+- **Opting out.** The heartbeat's opt-outs (`STRIDE_LIVE_REPORTING` set to
+  `0`, `false`, `off` or `no`, or a `live_reporting: off` line in
+  `.stride.md`) turn the step events off too.
+- **No task-runner.** This plugin has no task-runner agent, so stride's rule
+  that a runner claims as `<dispatcher> (stride:task-runner)` (porting guide
+  section 25) does not apply.
+- **What this cannot promise.** The spawn events rest on Codex's documentation,
+  not a running session: it does not name the `spawn_agent` argument that
+  holds the agent type, so if Codex calls it something other than
+  `agent_type` or `subagent_type`, spawns send nothing and only the claim and
+  complete events reach the board. A completion command the guard passes but
+  whose request then never runs still sends `complete started`.
+
 #### Attachments in the workflow
 
 The download only helps if the agents look at it, so the workflow hands it on.
@@ -548,6 +623,17 @@ There are two install shapes, and they differ here:
     "hooks": {
       "PreToolUse": [
         {
+          "matcher": "Agent",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "/absolute/path/to/.agents/hooks/stride-hook.sh agent-step",
+              "async": false,
+              "timeout": 5
+            }
+          ]
+        },
+        {
           "matcher": "*",
           "hooks": [
             {
@@ -568,6 +654,17 @@ There are two install shapes, and they differ here:
               "command": "/absolute/path/to/.agents/hooks/stride-hook.sh post",
               "async": false,
               "timeout": 60
+            }
+          ]
+        },
+        {
+          "matcher": "Agent",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "/absolute/path/to/.agents/hooks/stride-hook.sh agent-step-post",
+              "async": false,
+              "timeout": 5
             }
           ]
         },

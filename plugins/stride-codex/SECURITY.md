@@ -80,6 +80,36 @@ a session signal at most once a minute (W3262, a port of stride W3261).
   writes a stop notice.
 - **Opt-out:** the heartbeat's opt-outs turn it off too.
 
+## The step events
+
+While a task is claimed, the hooks post step events (W3331, a port of stride
+W3273 and W3274): `claim` finished after a claim, `complete` started and the
+skipped steps just before a completion, and `explorer`, `planner` or
+`reviewer` started and finished around a subagent spawn.
+
+- **Request:** `POST /api/tasks/<id>/activity` with the heartbeat's headers,
+  hosts, token handling and 2-second limit, and the body
+  `{"claim_id":<n>,"events":[…],"client":{"plugin":"stride-codex","version":"<v>"}}`.
+  The body is written to a 0600 `.stride/.heartbeat-body.*` file and passed
+  to curl as `--data-binary @file`, never in its argument list.
+- **The prompt is never read.** The `agent-step` phases read only the agent
+  type (`tool_input.agent_type`, else `tool_input.subagent_type`) and
+  `tool_use_id`, inside `jq`, each checked against a fixed charset; the
+  message, items, any prompt and the tool result never reach a shell variable,
+  a file or a request. The completion's skipped steps are read from
+  `workflow_steps` in `.stride/.outcomes-<stem>.json` (name, `dispatched`,
+  `reason_code` and `reason`, cut to 200 code points).
+- **Never sent:** the prompt or message, `tool_use_id`, the command, the agent
+  name, hook output, file contents or diffs, and never a hook step.
+- **Local files:** `.stride/.step-sent.*` (empty markers),
+  `.stride/.agent-step.*` (a start time in milliseconds) and
+  `.stride/.heartbeat-body.*` (removed after each post). Log lines are tagged
+  `step=<name>` and carry fixed fields only; never a body, a reason or the
+  token.
+- **What reaches the model:** nothing. The phases print nothing and always exit
+  0.
+- **Opt-out:** the heartbeat's opt-outs turn them off too.
+
 ## Other network calls
 
 - **Attachment download** (on a successful claim): the files the claimed task
