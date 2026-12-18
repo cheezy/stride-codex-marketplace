@@ -64,6 +64,9 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         with open(log_path, "a") as f:
             f.write(self.path + "\n")
+        if self.path.startswith("/api/tasks/next") and "exclude=W4220" in self.path:
+            # An over-strict server that refuses exclude= (W3326).
+            self.send_response(422); self.end_headers(); return
         if self.path.startswith("/api/tasks/next"):
             body = {"data": {"identifier": "W9001", "needs_review": False}}
         elif self.path.startswith("/api/tasks/W9000"):
@@ -136,6 +139,7 @@ verdict() {
     esac
   elif [ "$3" = "0" ]; then
     case "$2" in
+      *'skip list'*) printf 'skip-permit' ;;
       *'terminal state 5 '*) printf 'state5' ;;
       *'this stop is unsanctioned'*) printf 'unsanctioned' ;;
       *'terminal state'*) printf 'other-state' ;;
@@ -284,6 +288,61 @@ if [ -e "$PROJ/.stride/.stop-gate-blocks" ]; then
 else
   pass "the state 5 permit resets the block counter"
 fi
+
+echo "== The skip list (W3326, a port of stride W3324) =="
+
+SKIP_SH="$SCRIPT_DIR/stride-skip-list.sh"
+skip_add() {    # <session-id> <ID> — one entry through the helper itself
+  CODEX_PROJECT_DIR="$PROJ" CODEX_SESSION_ID="$1" bash "$SKIP_SH" add "$2" failed > /dev/null 2>&1
+}
+
+# 10. The next task is on this session's skip list: exclude= goes out, and an
+# answer naming the skipped task anyway (an older server) permits, never blocks.
+new_project; mode_file "$SID"; completed; skip_add "$SID" W9001
+run_gate "the next task on this session's skip list permits, never blocks" skip-permit
+assert_eq "the gate sends the skip list as exclude=" \
+  "/api/tasks/next?response_view=slim&exclude=W9001" "$(head -n 1 "$REQ_LOG")"
+case "$SH_OUT" in
+  *W9001*) fail "the skip permit never names the skipped task claimable" ;;
+  *) pass "the skip permit never names the skipped task claimable" ;;
+esac
+
+# 11. A server that refuses exclude= (422) is asked once more without it, and
+# the whole-list check still keeps the skipped task from being named.
+new_project; mode_file "$SID"; completed; skip_add "$SID" W4220; skip_add "$SID" W9001
+run_gate "a 422 to exclude= retries once without it and still permits" skip-permit
+assert_eq "a 422 to exclude=: two requests" "2" "$(wc -l < "$REQ_LOG" | tr -d ' ')"
+assert_eq "a 422 to exclude=: the retry carries no exclude=" \
+  "/api/tasks/next?response_view=slim" "$(sed -n 2p "$REQ_LOG")"
+
+# 12. A skip list that does not hold the next task changes only the URL.
+new_project; mode_file "$SID"; completed; skip_add "$SID" W8000
+run_gate "a skip list without the next task still blocks" block-claimable
+assert_eq "the exclude= value is the live skip list" \
+  "/api/tasks/next?response_view=slim&exclude=W8000" "$(head -n 1 "$REQ_LOG")"
+
+# 13. No skip file: the request is the one this gate always made.
+new_project; mode_file "$SID"; completed
+run_gate "no skip file: the gate blocks as before" block-claimable
+assert_eq "no skip file: no exclude=" "/api/tasks/next?response_view=slim" "$(cat "$REQ_LOG")"
+
+# 14. Another session's continuous-mode file: its skip list is not this
+# session's, so the gate neither sends nor honours it.
+new_project; mode_file "sess-B"; completed; skip_add "sess-B" W9001
+run_gate "another session's skip list is not honoured" block-claimable
+assert_eq "another session's skip list: no exclude=" "/api/tasks/next?response_view=slim" "$(cat "$REQ_LOG")"
+
+# 15. Continuous mode off (no mode file): a stray skip file changes nothing.
+new_project; completed; skip_add "$SID" W9001
+run_gate "no continuous-mode file: a stray skip file changes nothing" block-claimable
+
+# 16. An entry of this session's under the `unknown` sentinel is honoured.
+new_project; mode_file unknown; completed; skip_add unknown W9001
+run_gate "unknown session: the skip list is honoured" skip-permit
+
+# 17. A held claim never reads the skip list: the claim is still ours.
+new_project; mode_file "$SID"; held_claim; skip_add "$SID" W9000
+run_gate "a held claim on a skipped task still blocks" block-held
 
 echo
 echo "Passed: $PASS  Failed: $FAIL"

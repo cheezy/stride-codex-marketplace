@@ -65,6 +65,7 @@ had to move the entries; this is the check that catches it.)
    bash hooks/test-stride-wait.sh
    bash hooks/test-stride-continuous.sh
    bash hooks/test-stride-stop-gate.sh
+   bash hooks/test-continuous-skip.sh
    ```
 
    and the fleet drift check from the `stride` repository

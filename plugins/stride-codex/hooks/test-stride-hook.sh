@@ -549,8 +549,8 @@ b' "$G_CMD" "$G_OK")"
     "$(grep -cE '^cp .*/hooks/hooks\.json" "\$INSTALL_DIR/hooks/hooks\.json"$' "$PORT_ROOT/install.sh" || true)"
   assert_eq "1z2: install.sh creates the hooks directory" "1" \
     "$(grep -cE '^mkdir -p .*\$INSTALL_DIR/hooks"' "$PORT_ROOT/install.sh" || true)"
-  assert_eq "1z2: install.ps1 copies all six hook files" "1" \
-    "$(grep -cF "foreach (\$hookFile in @('stride-hook.sh', 'stride-stop-gate.sh', 'hooks.json', 'check-plugin-current.sh', 'stride-wait.sh', 'stride-continuous.sh'))" "$PORT_ROOT/install.ps1" || true)"
+  assert_eq "1z2: install.ps1 copies all seven hook files" "1" \
+    "$(grep -cF "foreach (\$hookFile in @('stride-hook.sh', 'stride-stop-gate.sh', 'hooks.json', 'check-plugin-current.sh', 'stride-wait.sh', 'stride-continuous.sh', 'stride-skip-list.sh'))" "$PORT_ROOT/install.ps1" || true)"
   assert_eq "1z2: install.ps1 creates the hooks directory" "1" \
     "$(grep -cF "New-Item -ItemType Directory -Force -Path (Join-Path \$InstallDir 'hooks')" "$PORT_ROOT/install.ps1" || true)"
   assert_eq "1z2: the port gitignores .stride/" "1" \
@@ -10677,7 +10677,7 @@ g43_wiring() {
   a=$(grep -cF '6. **Continuous mode — the user'"'"'s choice alone, decided here.**' "$1")
   b=$(grep -cF '**Continuous mode waits instead:**' "$1")
   c=$(grep -cF '**Continuous mode waits at an empty Ready column**' "$1")
-  d=$(for id in continuous-mode-opt-in wait-script-contract continuous-waiting-state; do grep -cF "<!-- canon:$id v1 -->" "$2"; done | tr '\n' ' ')
+  d=$(for id in continuous-mode-opt-in wait-script-contract continuous-waiting-state; do grep -cF "<!-- canon:$id v2 -->" "$2"; done | tr '\n' ' ')
   e=$(grep -cE '<!-- canon:(continuous-mode-opt-in|wait-script-contract|continuous-waiting-state) ' "$1")
   printf '%s %s %s %s%s' "$a" "$b" "$c" "$d" "$e"
 }
@@ -10685,7 +10685,7 @@ if [ -f "$G43_WF" ] && [ -f "$G43_CM" ]; then
   assert_eq "43a: Step 0 item 6, both Step 9 lines, each canon anchor once in the reference file and none in SKILL.md" \
     "1 1 1 1 1 1 0" "$(g43_wiring "$G43_WF" "$G43_CM")"
   cp "$G43_WF" "$G43_X/wf.md"; cp "$G43_CM" "$G43_X/cm.md"
-  sed -i.bak 's/<!-- canon:wait-script-contract v1 -->//' "$G43_X/cm.md"
+  sed -i.bak 's/<!-- canon:wait-script-contract v2 -->//' "$G43_X/cm.md"
   assert_eq "43n1: break-it -- a dropped canon anchor fails 43a" "1 1 1 1 0 1 0" "$(g43_wiring "$G43_X/wf.md" "$G43_X/cm.md")"
   cp "$G43_CM" "$G43_X/cm.md"; sed -i.bak 's/\*\*Continuous mode waits instead:\*\*/Continuous mode waits instead:/' "$G43_X/wf.md"
   assert_eq "43n2: break-it -- a lost Step 9 review-wait line fails 43a" "1 0 1 1 1 1 0" "$(g43_wiring "$G43_X/wf.md" "$G43_X/cm.md")"
@@ -10711,22 +10711,22 @@ assert_eq "43n3: break-it -- a window past the host timeout and a non-executable
 # g43_install <install.sh> <install.ps1>: copies in each installer
 g43_install() {
   printf '%s %s %s' \
-    "$(grep -cE '^cp .*/hooks/stride-(wait|continuous)\.sh' "$1")" \
+    "$(grep -cE '^cp .*/hooks/stride-(wait|continuous|skip-list)\.sh' "$1")" \
     "$(grep -cF "'stride-wait.sh', 'stride-continuous.sh'" "$2")" \
     "$(grep -c 'stride-workflow/\*\.md\|stride-workflow.*\*\.md' "$1" | awk '{print ($1>0)?"refs":"norefs"}')"
 }
-assert_eq "43d: both installers copy the two scripts and install.sh copies the reference files" \
-  "2 1 refs" "$(g43_install "$PORT_ROOT/install.sh" "$PORT_ROOT/install.ps1")"
+assert_eq "43d: both installers copy the three scripts (wait, continuous, skip list) and install.sh copies the reference files" \
+  "3 1 refs" "$(g43_install "$PORT_ROOT/install.sh" "$PORT_ROOT/install.ps1")"
 cp "$PORT_ROOT/install.sh" "$G43_X/install.sh"; cp "$PORT_ROOT/install.ps1" "$G43_X/install.ps1"
 sed -i.bak '/hooks\/stride-wait\.sh" "\$INSTALL_DIR\/hooks\/stride-wait\.sh"$/d' "$G43_X/install.sh"
 assert_eq "43n4: break-it -- an installer missing stride-wait.sh fails 43d" \
-  "1 1 refs" "$(g43_install "$G43_X/install.sh" "$G43_X/install.ps1")"
+  "2 1 refs" "$(g43_install "$G43_X/install.sh" "$G43_X/install.ps1")"
 # 43e: the three new suites run green here, so a red one cannot ship behind this suite
 G43_SUITES=""
-for s in test-stride-wait.sh test-stride-continuous.sh test-stride-stop-gate.sh; do
+for s in test-stride-wait.sh test-stride-continuous.sh test-stride-stop-gate.sh test-continuous-skip.sh; do
   if bash "$SCRIPT_DIR/$s" > "$G43_X/$s.log" 2>&1; then G43_SUITES="$G43_SUITES ok"; else G43_SUITES="$G43_SUITES FAIL:$s"; fi
 done
-assert_eq "43e: the wait, continuous and stop-gate suites pass" " ok ok ok" "$G43_SUITES"
+assert_eq "43e: the wait, continuous, stop-gate and skip-list suites pass" " ok ok ok ok" "$G43_SUITES"
 
 
 # ---------------------------------------------------------------------------

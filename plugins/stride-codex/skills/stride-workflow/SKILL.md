@@ -123,7 +123,7 @@ Whether you arrive here from a creation intent or the build loop, **a claim fail
 
 ## Step 1: Task Discovery
 
-**Call `GET /api/tasks/next?response_view=slim` to find the next available task.** The slim view is a short summary (`identifier`, `type`, `complexity`, `dependencies` and a few other keys): enough to pick the task and claim it, but none of the fields below. A server too old to know the parameter ignores it and sends the whole task instead, which works just as well. Either way, take the task's details from the Step 2 claim response, which is always the full task, and read it completely:
+**Call `GET /api/tasks/next?response_view=slim` to find the next available task.** The slim view is a short summary (`identifier`, `type`, `complexity`, `dependencies` and a few other keys): enough to pick the task and claim it, but none of the fields below. A server too old to know the parameter ignores it and sends the whole task instead, which works just as well. Either way, take the task's details from the Step 2 claim response, which is always the full task, and read it completely. In continuous mode, add `&exclude=<the line stride-skip-list.sh exclude prints>` when that line is non-empty, and never claim a task on the skip list ([optional-continuous-mode.md](optional-continuous-mode.md) § The skip list):
 - `title`, `description`, `why`, `what`
 - `acceptance_criteria` -- your definition of done
 - `key_files` -- which files you'll modify

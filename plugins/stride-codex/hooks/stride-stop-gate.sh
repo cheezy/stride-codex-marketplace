@@ -5,13 +5,20 @@
 # Refuses to end a session while work demonstrably remains. Reads the records
 # written by stride-hook.sh (W2141, W2181) and blocks in exactly TWO cases,
 # which are MUTUALLY EXCLUSIVE — they are the two sides of one file test, so
-# at most one can apply and the gate makes at most ONE API call either way:
+# at most one can apply and the gate makes at most ONE API call either way
+# but one: a server that refuses exclude= with a 422 is asked once more
+# without it (W3326):
 #
 #   1. An unfollowed completion (W2142):
 #     .stride/.loop-state.json exists
 #     AND its needs_review is the JSON boolean false
 #     AND GET <base>/api/tasks/next?response_view=slim answers 200 with a
 #         claimable identifier
+#     AND (W3326, a port of stride W3324) that identifier is not on this
+#         session's skip list (.stride/.session-skip, read only through
+#         stride-skip-list.sh): in continuous mode its live entries go out as
+#         exclude=, and an answer naming one of them anyway permits as
+#         state 1, never a block
 #
 #   2. A held claim (W2181):
 #     .stride/.loop-state.json does NOT exist
@@ -252,6 +259,15 @@ fi
 # <<< project root (D410)
 
 LOOP_STATE_FILE="$PROJECT_DIR/.stride/.loop-state.json"
+# (W3326) The session's skip list, read only through stride-skip-list.sh, which
+# validates every identifier. A task on it is never named claimable here.
+SKIP_FILE="$PROJECT_DIR/.stride/.session-skip"
+# The helper sits beside this script. Parameter expansion, not dirname: nothing
+# at top level may run an external command before the jq check.
+case "$0" in
+  */*) SKIP_HELPER="${0%/*}/stride-skip-list.sh" ;;
+  *) SKIP_HELPER="./stride-skip-list.sh" ;;
+esac
 BLOCK_COUNTER_FILE="$PROJECT_DIR/.stride/.stop-gate-blocks"
 # W2181. The claim pointer: which task this session most recently claimed and
 # has not completed. Written by the recorder's before_doing arm and cleared by
@@ -594,9 +610,49 @@ else
   _req_url="$_api_base/api/tasks/next?response_view=slim"
 fi
 
-_resp=$(curl -s --connect-timeout 3 --max-time 5 -w '\n%{http_code}' \
-  -H "Authorization: Bearer $_token" \
-  "$_req_url" 2>/dev/null || printf '')
+gate_get() {
+  curl -s --connect-timeout 3 --max-time 5 -w '\n%{http_code}' \
+    -H "Authorization: Bearer $_token" \
+    "$1" 2>/dev/null || printf ''
+}
+
+# (W3326, a port of stride W3324) In continuous mode the session's skip list
+# rides on the /next request as exclude=, exactly as the ready wait sends it:
+# only when the skip file exists, only the helper's own validated output, and
+# only identifiers and commas, or nothing. The entries are this session's when
+# .stride/.continuous-mode is ours — `unknown`, or the id this Stop input (or
+# CODEX_SESSION_ID, then CLAUDE_SESSION_ID) carries — and the helper is asked
+# for that file's id, the one the agent's shell wrote both files with. No skip
+# file, or no continuous-mode file of ours, means the request and every answer
+# below are the ones this gate always made.
+_skip_sid=''
+_excl=''
+if [ "$GATE_MODE" != "held" ] && [ -f "$SKIP_FILE" ] && [ -f "$PROJECT_DIR/.stride/.continuous-mode" ]; then
+  _sk_current=$(printf '%s' "$INPUT" | jq -r 'try (if (.session_id | type) == "string" then .session_id else "" end) catch ""' 2>/dev/null || printf '')
+  [ -n "$_sk_current" ] || _sk_current="${CODEX_SESSION_ID:-}"
+  [ -n "$_sk_current" ] || _sk_current="${CLAUDE_SESSION_ID:-}"
+  _sk_mode_sid=$(jq -r 'try (if type == "object" and (.session_id | type) == "string"
+                               and (.session_id | test("\\A[A-Za-z0-9_-]+\\z")) then .session_id else "" end) catch ""' \
+    "$PROJECT_DIR/.stride/.continuous-mode" 2>/dev/null || printf '')
+  if [ "$_sk_mode_sid" = "unknown" ]; then
+    _skip_sid=unknown
+  elif [ -n "$_sk_mode_sid" ] && [ "$_sk_mode_sid" = "$_sk_current" ]; then
+    _skip_sid="$_sk_mode_sid"
+  fi
+  if [ -n "$_skip_sid" ]; then
+    _excl=$(CODEX_SESSION_ID="$_skip_sid" CODEX_PROJECT_DIR="$PROJECT_DIR" bash "$SKIP_HELPER" exclude 2>/dev/null || printf '')
+    case "$_excl" in *[!A-Za-z0-9,]*) _excl='' ;; esac
+  fi
+fi
+[ -z "$_excl" ] || _req_url="$_req_url&exclude=$_excl"
+
+_resp=$(gate_get "$_req_url")
+# A server that refuses exclude= (422) is asked once more without it; the
+# whole-list check below still keeps a skipped task from being named. This is
+# the one path with a second call.
+if [ -n "$_excl" ] && [ "${_resp##*$'\n'}" = "422" ]; then
+  _resp=$(gate_get "$_api_base/api/tasks/next?response_view=slim")
+fi
 if [ -z "$_resp" ]; then
   permit "the API could not be reached, or the request timed out"
 fi
@@ -710,6 +766,20 @@ NEXT_IDENT=$(printf '%s' "$_body" \
   | jq -j -s 'try (if (.[0].data.identifier | type) == "string" then .[0].data.identifier else "" end) catch ""' \
     2>/dev/null; printf x)
 NEXT_IDENT="${NEXT_IDENT%x}"
+# (W3326) Never name a skipped task claimable. An older server ignores
+# exclude=, and exclude= carries only the 50 most recent entries, so the answer
+# is checked against the whole live list, as the ready wait checks it. A hit
+# means nothing claimable remains outside this session's skip list. Before the
+# re-block budget, so it spends none of it.
+if [ -n "$_skip_sid" ]; then
+  _next_up=$(printf '%s' "$NEXT_IDENT" | tr '[:lower:]' '[:upper:]')
+  while read -r _sk _rest; do
+    [ "$_sk" = "$_next_up" ] \
+      && permit "no claimable task remains outside this session's skip list"
+  done <<SKIPPED
+$(CODEX_SESSION_ID="$_skip_sid" CODEX_PROJECT_DIR="$PROJECT_DIR" bash "$SKIP_HELPER" list 2>/dev/null)
+SKIPPED
+fi
 COUNTER_KEY="$COMPLETED_IDENT"
 fi
 

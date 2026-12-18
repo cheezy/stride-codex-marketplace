@@ -119,8 +119,9 @@ try {
     Write-Host "Installing hooks..."
     $hookSrcRoot = Join-Path $cloneDir 'hooks'
     $hookDest = Join-Path $InstallDir 'hooks'
-    # stride-wait.sh and stride-continuous.sh are continuous mode's (W3007).
-    foreach ($hookFile in @('stride-hook.sh', 'stride-stop-gate.sh', 'hooks.json', 'check-plugin-current.sh', 'stride-wait.sh', 'stride-continuous.sh')) {
+    # stride-wait.sh and stride-continuous.sh are continuous mode's (W3007);
+    # stride-skip-list.sh is its skip list (W3326).
+    foreach ($hookFile in @('stride-hook.sh', 'stride-stop-gate.sh', 'hooks.json', 'check-plugin-current.sh', 'stride-wait.sh', 'stride-continuous.sh', 'stride-skip-list.sh')) {
         Copy-Item -Path (Join-Path $hookSrcRoot $hookFile) -Destination (Join-Path $hookDest $hookFile) -Force
     }
 

@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.50.0] - 2026-12-18
+
+### Added
+
+- **Continuous mode skips a task it cannot finish and goes on** (W3326, a port of stride W3323 and the skip-list half of W3324). A task-level failure in continuous mode — tests you cannot make pass, a blocking hook you could not clear, a review you cannot complete, a task too sparse to implement, a confirm read that disagrees, the same claim failing twice — no longer stops the loop: the agent adds the task to the session's skip list with the new `hooks/stride-skip-list.sh` (`add`, `list`, `exclude`, `clear`; `.stride/.session-skip`, one tab-separated line of session id, identifier, reason, recheck and added times, never task content or a token), unclaims it, stashes its half-done work with `git stash push --include-untracked`, reports one line and returns to Step 1. `waiting_external` is offered again after an hour and `claim_blocked` after 15 minutes. Only a session-wide error (401 or 403, an API it cannot reach, missing configuration) or the user's stop ends the loop. Step 0 clears the skip list in every session. The helper is stride's at 34838b6 with this port's root walk (`CODEX_PROJECT_DIR`, then `CLAUDE_PROJECT_DIR`, then the `.stride.md` walk `stride-wait.sh` uses) and session-id chain (`CODEX_SESSION_ID`, then `CLAUDE_SESSION_ID`, else `unknown`). `install.sh`, `install.ps1` and the README's manual copy steps install it beside the other hooks, and the new `hooks/test-continuous-skip.sh` covers the helper, the wait script's `exclude=` and the doc parity of the dispositions.
+
+### Changed
+
+- **The ready wait sends the skip list as `exclude=`** (W3326, a port of stride W3323). `hooks/stride-wait.sh ready` re-reads the live skip list on every poll and appends `&exclude=<IDENTIFIERS>` after `wait=`, validated to identifiers and commas; a 422 while `exclude=` was sent drops it for the rest of the run instead of ending the wait, and an identifier on the whole live list is never printed, even from an older server that ignores the parameter.
+- **The Stop gate never names a skipped task claimable** (W3326, a port of stride W3324). After a `needs_review=false` completion, while this session's `.stride/.continuous-mode` is present, the gate sends the skip list as `exclude=` on its `/next` check, asks once more without it on a 422, and permits rather than blocks when the answer names a skipped task, before the re-block budget is spent. With no skip file, or no continuous-mode file of this session's, the request is the one the gate always made. Editing the gate changes its trust hash, so Codex asks you to approve it again after the update. `hooks/test-stride-stop-gate.sh` gains the skip-list cases.
+- **The continuous-mode canon entries move to v2.** `continuous-mode-opt-in`, `wait-script-contract` and `continuous-waiting-state` in `skills/stride-workflow/optional-continuous-mode.md` now carry v2, with the skip list, the skip dispositions and "a skip is not a terminal state". Test Group 43 pins the new versions and the new hook file.
+- **Not applicable here:** stride W3324's running-subagent permit in the Stop gate (Codex's Stop input names no running agents, docs/HOOK_RESEARCH.md § W2594, and this port has no task runner or dispatcher mode, so no runner can be working while the gate runs); stride W3325's `dirty_tree` skip reason and dispatch check (dispatcher mode only); the runner-record dispositions; the PowerShell twins (this port ships bash only); and canon's physical-directory start for the root walk (this port keeps the logical `.stride.md` walk its wait script, opt-in helper and Stop gate share, so all of them read one `.stride/`).
+
 ## [1.49.0] - 2026-12-18
 
 ### Added

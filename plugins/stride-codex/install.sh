@@ -87,7 +87,9 @@ chmod +x "$INSTALL_DIR/hooks/stride-hook.sh" "$INSTALL_DIR/hooks/stride-stop-gat
 # stride-workflow skill runs from <skill-dir>/../../hooks/.
 cp "$TMPDIR/stride-codex/hooks/stride-wait.sh" "$INSTALL_DIR/hooks/stride-wait.sh"
 cp "$TMPDIR/stride-codex/hooks/stride-continuous.sh" "$INSTALL_DIR/hooks/stride-continuous.sh"
-chmod +x "$INSTALL_DIR/hooks/stride-wait.sh" "$INSTALL_DIR/hooks/stride-continuous.sh"
+# Its skip list (W3326), read by the wait script and the Stop gate too.
+cp "$TMPDIR/stride-codex/hooks/stride-skip-list.sh" "$INSTALL_DIR/hooks/stride-skip-list.sh"
+chmod +x "$INSTALL_DIR/hooks/stride-wait.sh" "$INSTALL_DIR/hooks/stride-continuous.sh" "$INSTALL_DIR/hooks/stride-skip-list.sh"
 
 # Record the installed version (W2591). This copy carries no plugin.json, so
 # Step 0's check-plugin-current.sh reads hooks/stride-codex.version instead. A

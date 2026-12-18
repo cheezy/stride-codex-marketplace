@@ -44,6 +44,16 @@
 # a server answering at once) also keeps the interval, so the loop never
 # spins. 429, 5xx and transport errors keep the backoff whatever the header.
 #
+# Skip list (ready mode only, W3326, a port of stride W3323). Each poll
+# re-reads the session's skip list through stride-skip-list.sh and, when it
+# holds live entries, appends exclude=<IDENTIFIERS> after wait=, so a skipped
+# task is never offered again and a task whose recheck time has passed is
+# offered from the next poll on. The value is validated a second time here; a
+# 422 while exclude= was sent (an over-strict server) drops exclude= for the
+# rest of the run rather than ending the wait. An older server ignores the
+# parameter, so an answer naming a skipped identifier is read as "nothing
+# yet", never printed.
+#
 # Knobs (environment; non-digits exit 2):
 #   STRIDE_WAIT_WINDOW_S    total wait before giving up      (default 90, 1..3600)
 #   STRIDE_WAIT_INTERVAL_S  seconds between polls            (default 60, >= 1)
@@ -96,6 +106,10 @@ resolve_project_dir() {
 
 PROJECT_DIR=$(resolve_project_dir)
 STOP_FILE="$PROJECT_DIR/.stride/.continuous-stop"
+SKIP_FILE="$PROJECT_DIR/.stride/.session-skip"
+SKIP_HELPER="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/stride-skip-list.sh"
+NO_EXCLUDE=0
+EXCL=''
 USAGE='usage: stride-wait.sh ready | review <task-id> <completed-at>'
 
 TMP_DIR=""
@@ -275,18 +289,48 @@ poll_once() {
     _path="$PATH_Q&wait=$WAIT_S"
     _max=$((MAX_TIME + WAIT_S))
   fi
+  EXCL=''
+  if [ "$MODE" = ready ] && [ "$NO_EXCLUDE" = 0 ] && [ -f "$SKIP_FILE" ]; then
+    EXCL=$(CODEX_PROJECT_DIR="$PROJECT_DIR" bash "$SKIP_HELPER" exclude 2>/dev/null)
+    # Identifiers and commas only, or nothing: a stray value must never
+    # reach the URL, where the server would answer it with a 422.
+    case "$EXCL" in *[!A-Za-z0-9,]*) EXCL='' ;; esac
+    [ -z "$EXCL" ] || _path="$_path&exclude=$EXCL"
+  fi
   http_get "$_path" "$_max"
   case "$CODE" in
     000 | 429 | 5??) return 1 ;;
     401 | 403) finish "auth failed ($CODE)" 3 ;;
     404) [ "$MODE" = ready ] && return 0; finish "error ($CODE)" 5 ;;
+    422)
+      if [ -n "$EXCL" ]; then
+        NO_EXCLUDE=1
+        echo "stride-wait: the server refused exclude (422); polling without it" >&2
+        return 0
+      fi
+      finish "error ($CODE)" 5
+      ;;
     2??) ;;
     *) finish "error ($CODE)" 5 ;;
   esac
   if [ "$MODE" = ready ]; then
     local _id
     _id=$(json_field "$BODY_FILE" identifier)
-    if is_ident "$_id"; then finish "$_id" 0; fi
+    if is_ident "$_id"; then
+      # An older server ignores exclude=, and exclude= carries only the 50
+      # most recent: check the whole live list, so a skipped task is never
+      # printed before its recheck time.
+      if [ -f "$SKIP_FILE" ]; then
+        local _up _sk _rest
+        _up=$(printf '%s' "$_id" | tr '[:lower:]' '[:upper:]')
+        while read -r _sk _rest; do
+          [ "$_sk" = "$_up" ] && return 0
+        done <<SKIPPED
+$(CODEX_PROJECT_DIR="$PROJECT_DIR" bash "$SKIP_HELPER" list 2>/dev/null)
+SKIPPED
+      fi
+      finish "$_id" 0
+    fi
     return 0
   fi
   local _status _at

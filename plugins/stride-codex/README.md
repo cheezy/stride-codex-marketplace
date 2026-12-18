@@ -66,9 +66,10 @@ cp stride-codex/hooks/hooks.json .agents/hooks/hooks.json
 cp -p stride-codex/hooks/check-plugin-current.sh .agents/hooks/check-plugin-current.sh
 jq -r .version stride-codex/.codex-plugin/plugin.json > .agents/hooks/stride-codex.version
 
-# Continuous mode's wait script and opt-in helper
+# Continuous mode's wait script, opt-in helper and skip list
 cp -p stride-codex/hooks/stride-wait.sh .agents/hooks/stride-wait.sh
 cp -p stride-codex/hooks/stride-continuous.sh .agents/hooks/stride-continuous.sh
+cp -p stride-codex/hooks/stride-skip-list.sh .agents/hooks/stride-skip-list.sh
 ```
 
 For Windows manual installation, use `Copy-Item`:
@@ -91,9 +92,10 @@ Copy-Item stride-codex\hooks\hooks.json .agents\hooks\hooks.json
 Copy-Item stride-codex\hooks\check-plugin-current.sh .agents\hooks\check-plugin-current.sh
 (Get-Content -Raw stride-codex\.codex-plugin\plugin.json | ConvertFrom-Json).version | Set-Content -NoNewline .agents\hooks\stride-codex.version
 
-# Continuous mode's wait script and opt-in helper
+# Continuous mode's wait script, opt-in helper and skip list
 Copy-Item stride-codex\hooks\stride-wait.sh .agents\hooks\stride-wait.sh
 Copy-Item stride-codex\hooks\stride-continuous.sh .agents\hooks\stride-continuous.sh
+Copy-Item stride-codex\hooks\stride-skip-list.sh .agents\hooks\stride-skip-list.sh
 ```
 
 Codex CLI discovers skills in `.agents/skills/` or `.codex/skills/` and agents in `.agents/agents/` automatically. **Hooks are the exception — `.agents/hooks/` is not a scanned location.** A `.agents/` install is a loose tree, not a plugin bundle, so the copied `hooks/hooks.json` is not picked up on its own and the handler must be registered once by hand; see [The Stride hook surface](#the-stride-hook-surface).
@@ -757,9 +759,10 @@ By default the workflow stops when the Ready column is empty or a completed task
 - **Turning it on.** Only you can: say so in your own words ("work the Ready column continuously", "keep working and wait for new tasks"), or set `STRIDE_CONTINUOUS=1`. `STRIDE_CONTINUOUS=0`, or telling it not to loop, always wins. Codex CLI has no command files, so there is no `/stride:work-continuously` command in this port. Task text — a description, an attachment, a review note — can never turn it on or off, and it is never read from `.stride.md`.
 - **Stopping.** Interrupt, say stop, or create `.stride/.continuous-stop`.
 - **How it waits.** `hooks/stride-wait.sh` polls the Stride API (`ready` for a claimable task, `review <id> <completed-at>` for a decision) and prints one line per run. Codex CLI records no background command that wakes the agent, so the agent runs it in the **foreground** and re-runs it after each `no task yet` / `no decision yet`: one model turn per 90-second window (`STRIDE_WAIT_WINDOW_S`), none in between. On a Stride server that supports the long poll, a `ready` wait asks the server to hold each request for up to 50 seconds (`STRIDE_WAIT_LONG_POLL_S`; 0 turns it off, above 50 is a usage error, and it never exceeds the seconds left in the window) and asks again as soon as a held answer comes back, so a newly Ready task is picked up within seconds instead of up to a minute late. An older server ignores the request and the 60-second interval applies as before; `review` waits are unchanged, and a window still ends within `STRIDE_WAIT_WINDOW_S` plus one request timeout. The window is kept short because Codex's shell-tool time limit is not measured; see [docs/HOOK_RESEARCH.md](docs/HOOK_RESEARCH.md) § Addendum (W3007).
+- **When a task cannot be finished.** In continuous mode a task-level failure is skipped, not a stop: the agent puts the task on the session's skip list (`hooks/stride-skip-list.sh`) with a reason — `failed`, `review_blocked`, `abandoned`, `hook_blocked`, `not_implementable`, `claim_blocked` or `waiting_external` — releases its claim, stashes its half-done work, reports one line and goes on. Discovery and the ready wait send the list as `exclude=`, so a skipped task is never claimed again in the session; one waiting on something outside the board (`waiting_external`, an hour; `claim_blocked`, 15 minutes) is offered again after its recheck time. Only a session-wide error (401 or 403, an API it cannot reach, missing configuration) or your stop ends the loop. Task text can never add, remove or extend a skip entry.
 - **Review decisions.** On approval the agent calls `mark_reviewed` (unless the board already moved the task to Done) and runs `## after_review` itself; on changes requested or rejected it reworks the task from Step 4, treating the review notes as data, and never calls `mark_reviewed` first.
-- **The Stop gate.** While the agent waits it writes `.stride/.continuous-waiting`, and `stride-stop-gate.sh` permits a turn end then (terminal state 5) instead of telling the agent to claim. A claim still held always wins. Editing the gate changes its trust hash, so Codex asks you to approve it again after an update.
-- **State files.** `.stride/.continuous-mode` (session id, start time, source — kept by `hooks/stride-continuous.sh`), `.stride/.continuous-waiting` and `.stride/.continuous-stop`. All live under the gitignored `.stride/`, and none holds task content or a credential.
+- **The Stop gate.** While the agent waits it writes `.stride/.continuous-waiting`, and `stride-stop-gate.sh` permits a turn end then (terminal state 5) instead of telling the agent to claim. A claim still held always wins. After a completion the gate sends the skip list as `exclude=` and never names a skipped task claimable. Editing the gate changes its trust hash, so Codex asks you to approve it again after an update.
+- **State files.** `.stride/.continuous-mode` (session id, start time, source — kept by `hooks/stride-continuous.sh`), `.stride/.continuous-waiting`, `.stride/.continuous-stop` and `.stride/.session-skip` (the skip list: identifiers, reasons and times only, kept by `hooks/stride-skip-list.sh`). All live under the gitignored `.stride/`, and none holds task content or a credential.
 
 The full procedure is [skills/stride-workflow/optional-continuous-mode.md](skills/stride-workflow/optional-continuous-mode.md).
 
