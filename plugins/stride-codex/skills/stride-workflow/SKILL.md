@@ -1583,6 +1583,23 @@ gh pr create \
 
 `## after_goal` is not coupled to PR creation. Other valid uses include posting to Slack with `curl`, archiving artifacts, kicking off a release pipeline, or running a project-level smoke test.
 
+### Report each section's outcome (live reporting)
+
+The board shows each `after_doing` and `before_review` run on the agent's card. You run those commands, so call the hook script around each section, one shell call each. Replace `<skill-dir>` with this skill's absolute directory in **every** call (no shell variable survives between calls):
+
+```bash
+bash '<skill-dir>/../../hooks/stride-hook.sh' hook-outcome after_doing started
+bash '<skill-dir>/../../hooks/stride-hook.sh' hook-outcome after_doing finished
+bash '<skill-dir>/../../hooks/stride-hook.sh' hook-outcome before_review started
+bash '<skill-dir>/../../hooks/stride-hook.sh' hook-outcome before_review finished
+```
+
+- `started` goes just before the section's first command, `finished` after its last command passed.
+- When a command fails, report it **before** you start fixing: `hook-outcome <section> failed <n>`, where `<n>` is that command's number in the section, counting from 1, skipping comments and blank lines, with a backslash-continued line counted once. When the command ran out of the section's timeout, add `timed-out`: `failed <n> timed-out`. The retry begins with `started` again.
+- The script times the run, counts the attempts and reads the command line from `.stride.md`. **Never pass it a command, a duration or any output.** It prints nothing and always exits 0, and it never changes what the hook result is; carry on whatever happens. `STRIDE_LIVE_REPORTING=0` turns it off.
+- A section with no commands needs no calls.
+- Run `before_review` **before** the completion call, as `stride-completing-tasks` orders it. Once the completion succeeds the claim is over and its events are not sent.
+
 ### 1. after_doing hook (blocking, 120s timeout)
 
 1. Read `.stride.md` `## after_doing` section

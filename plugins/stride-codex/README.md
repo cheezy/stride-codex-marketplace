@@ -451,9 +451,17 @@ is in, so its live card on `/agents` shows the current step and the time in it
   `.stride/.outcomes-<IDENTIFIER>.json` (else `.outcomes-<id>.json`), the file
   the completing skill merges into the body. A missing or symlinked file sends
   `complete started` alone.
-- **Hook steps are never sent.** `before_doing`, `after_doing`,
-  `before_review` and `after_review` are never sent, even as skipped: the
-  server refuses a whole request holding one with `422`.
+- **Hook outcomes.** `after_doing` and `before_review` report each run (W3282).
+  Codex's agent runs those commands itself, so the skills call
+  `hooks/stride-hook.sh hook-outcome <section> started`, then `finished`, or
+  `failed <n> [timed-out]`, where `<n>` is the number of the failing command in
+  the section. The script sends the attempt, the time since `started`, and, for
+  a failure, that command's line from `.stride.md`, cut to 200 characters on a
+  whole word, which the server redacts before storing it. A command line can
+  hold a secret, so keep secrets out of `.stride.md`. Command output is never
+  sent. Each run's posts share one 2-second limit, and nothing here changes a
+  hook's result. An agent that skips the calls reports no outcome.
+  `before_doing`, `after_review` and `after_goal` post no event.
 - **What is read from a spawn.** Only the agent type (`tool_input.agent_type`,
   else `tool_input.subagent_type`) and `tool_use_id`, each checked against a
   fixed charset inside `jq`. The message, items and any prompt are never read

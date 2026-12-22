@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.51.0] - 2026-12-21
+
+### Added
+
+- **Hook outcomes** (W3282, a port of stride W3280). The live card on `/agents` now shows a Codex agent's `after_doing` and `before_review` runs: started, then finished with its duration, or failed with the attempt, the failing command (cut to 200 characters; the server redacts it) and `timed_out`. Codex runs those sections itself, so the workflow and completing skills call `hooks/stride-hook.sh hook-outcome <section> <state>`; the script times the run and reads the command from `.stride.md`, and no command output is ever sent. `STRIDE_LIVE_REPORTING=0` turns it off. The shared heartbeat block is now stride 1.99.0's.
+
 ## [1.50.0] - 2026-12-18
 
 ### Added

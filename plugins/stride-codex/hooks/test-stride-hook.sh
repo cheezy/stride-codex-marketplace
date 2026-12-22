@@ -12137,6 +12137,238 @@ G47FLOW
   kill "$G47_SRV_PID" 2>/dev/null || :
   wait "$G47_SRV_PID" 2>/dev/null || :
 fi
+# ============================================================
+# Test Group 48: W3282 -- the hook outcomes
+# (a port of stride W3280)
+# ============================================================
+# Codex's agent runs the .stride.md sections, so the skills call
+# `stride-hook.sh hook-outcome <section> <state>` around them. Driven against
+# Group 45's stand-in API.
+echo ""
+echo "=== Test Group 48: W3282 hook outcomes ==="
+
+G48_DIR="$TMPDIR_TEST/w3282"
+mkdir -p "$G48_DIR"
+
+if ! command -v python3 > /dev/null 2>&1 || ! command -v curl > /dev/null 2>&1 \
+   || ! command -v jq > /dev/null 2>&1 || [ ! -f "${G45_DIR:-/nonexistent}/srv.py" ]; then
+  echo "  SKIP: Group 48: python3, curl, jq or Group 45's stand-in server missing"
+else
+  G45_SRV="$G48_DIR/srv"
+  G45_LOG="$G48_DIR/requests.log"
+  mkdir -p "$G45_SRV/api/tasks/4242"
+  python3 "$G45_DIR/srv.py" "$G45_SRV" "$G48_DIR/port" "$G45_LOG" > /dev/null 2>&1 &
+  G48_SRV_PID=$!
+  for _g48_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ -s "$G48_DIR/port" ] && break
+    sleep 0.25
+  done
+  G45_API="http://127.0.0.1:$(cat "$G48_DIR/port" 2>/dev/null)"
+  G45_ACT="$G45_SRV/api/tasks/4242/activity"
+
+  # g48_proj <name> -> a claimed project with both sections.
+  g48_proj() {
+    local _d
+    _d=$(g45_proj "48-$1")
+    cat > "$_d/.stride.md" <<'G48MD'
+## after_doing
+```bash
+# a comment is not a command
+echo one
+
+mix test \
+  --trace
+echo "three"
+```
+
+## before_review
+```bash
+echo review
+```
+G48MD
+    printf '%s' "$_d"
+  }
+  # g48_run <project> <args...> -> G45_RC, G48_ALL (stdout and stderr), G45_MS
+  g48_run() {
+    local _d="$1" _t0
+    shift
+    _t0=$(g45_now_ms)
+    G48_ALL=$(CODEX_PROJECT_DIR="$_d" bash "${G48_SCRIPT:-$HOOK_SCRIPT}" hook-outcome "$@" 2>&1 < /dev/null)
+    G45_RC=$?
+    G45_MS=$(( $(g45_now_ms) - _t0 ))
+  }
+  g48_events() { jq -r '.body | fromjson | .events[] | tojson' "$G45_LOG" 2>/dev/null; }
+  g48_last() { tail -n 1 "$G45_LOG" | jq -r '.body | fromjson | .events[0]' | jq -r "$1"; }
+
+  # --- 48a (matrix row 0): started, then finished or failed ---
+  g45_reset
+  G48_D=$(g48_proj a)
+  g48_run "$G48_D" after_doing started
+  assert_eq "48a: started exits 0 and prints nothing" "0:" "$G45_RC:$G48_ALL"
+  assert_eq "48a: the started body is stride's compact fixed-order body" \
+    '{"claim_id":777,"events":[{"step":"after_doing","state":"started","attempt":1}],"client":{"plugin":"stride-codex","version":"'"$G45_VER"'"}}' \
+    "$(g45_last .body)"
+  assert_eq "48a: posted to the claimed task" "/api/tasks/4242/activity" "$(g45_last .path)"
+  g48_run "$G48_D" after_doing finished
+  assert_eq "48a: finished carries the attempt and a whole duration" "after_doing finished 1 true" \
+    "$(g48_last '"\(.step) \(.state) \(.attempt) \(.duration_ms >= 0 and .duration_ms < 60000)"')"
+  g48_run "$G48_D" after_doing finished
+  assert_eq "48a: a second finished sends nothing" "2" "$(g45_count)"
+  g48_run "$G48_D" after_doing started
+  g48_run "$G48_D" after_doing failed 2
+  assert_eq "48a: failed names the second command, joined, and no more" \
+    'failed|2|mix test   --trace|step,state,attempt,duration_ms,failed_command' \
+    "$(g48_last '"\(.state)|\(.attempt)|\(.failed_command)|\(keys_unsorted | join(","))"')"
+
+  # --- 48b: no output can travel; before_review reports the same way ---
+  g45_reset
+  G48_D=$(g48_proj b)
+  g48_run "$G48_D" before_review started
+  g48_run "$G48_D" before_review failed "G48 SECRET OUTPUT"
+  assert_eq "48b: free text in place of a command number is not sent" "0" \
+    "$(grep -c 'G48 SECRET OUTPUT' "$G45_LOG")"
+  assert_eq "48b: before_review posts failed without a command" "before_review failed false" \
+    "$(g48_last '"\(.step) \(.state) \(has("failed_command"))"')"
+
+  # --- 48c (matrix row 1): a timeout ---
+  g45_reset
+  G48_D=$(g48_proj c)
+  g48_run "$G48_D" after_doing started
+  g48_run "$G48_D" after_doing failed 3 timed-out
+  assert_eq "48c: timed_out and the command as written" 'timed_out|echo "three"' \
+    "$(g48_last '"\(.reason_code)|\(.failed_command)"')"
+
+  # --- 48d: a long command is cut to 200 characters on a whole word ---
+  g45_reset
+  G48_D=$(g48_proj d)
+  { printf '## after_doing\n```bash\necho'; _g48_i=0
+    while [ "$_g48_i" -lt 40 ]; do printf ' word%02d' "$_g48_i"; _g48_i=$((_g48_i + 1)); done
+    printf '\n```\n'; } > "$G48_D/.stride.md"
+  g48_run "$G48_D" after_doing started
+  g48_run "$G48_D" after_doing failed 1
+  assert_eq "48d: at most 200 code points, ending on a whole word" "true true" \
+    "$(g48_last '.failed_command | "\(length <= 200) \(test("word[0-9]{2}$"))"')"
+
+  # --- 48e: retries count up, and a new claim starts again at 1 ---
+  g45_reset
+  G48_D=$(g48_proj e)
+  g48_run "$G48_D" after_doing started; g48_run "$G48_D" after_doing failed 1
+  g48_run "$G48_D" after_doing started
+  assert_eq "48e: a retried hook posts the next attempt" "2" "$(g48_last .attempt)"
+  printf "TASK_ID='4242'\nTASK_CLAIM_ID='778'\nAGENT_NAME='Claude Opus 5.5'\n" > "$G48_D/.stride/.heartbeat-claim"
+  g48_run "$G48_D" after_doing started
+  assert_eq "48e: another claim counts from 1" "1" "$(g48_last .attempt)"
+
+  # --- 48f (matrix row 4): two posts at once keep their attempts apart ---
+  g45_reset
+  G48_D=$(g48_proj f)
+  g48_run "$G48_D" after_doing started &
+  _g48_p1=$!
+  g48_run "$G48_D" after_doing started &
+  _g48_p2=$!
+  wait "$_g48_p1" "$_g48_p2"
+  assert_eq "48f: attempts 1 and 2" "1 2" \
+    "$(g48_events | jq -r .attempt | sort | tr '\n' ' ' | sed 's/ $//')"
+
+  # --- 48g (matrix row 2): a hanging server costs one hook run 2 s at most ---
+  g45_reset
+  G48_D=$(g48_proj g)
+  echo 6 > "$G45_ACT.sleep"
+  g48_run "$G48_D" after_doing started
+  assert_eq "48g: started exits 0 within about 2 s" "0 yes" \
+    "$G45_RC $([ "$G45_MS" -lt 3500 ] && echo yes || echo "no:$G45_MS")"
+  g48_run "$G48_D" after_doing failed 1
+  assert_eq "48g: the end call does not wait for that server again" "0 yes 1" \
+    "$G45_RC $([ "$G45_MS" -lt 1500 ] && echo yes || echo "no:$G45_MS") $(g45_count)"
+  rm -f "$G45_ACT.sleep"
+
+  # --- 48h: a 404 is silent and never fails ---
+  g45_reset
+  G48_D=$(g48_proj h)
+  echo 404 > "$G45_ACT.status"
+  g48_run "$G48_D" after_doing started
+  assert_eq "48h: 404 exits 0 silently" "0:" "$G45_RC:$G48_ALL"
+  rm -f "$G45_ACT.status"
+
+  # --- 48i (matrix row 3): off, unclaimed, or bad arguments send nothing ---
+  g45_reset
+  G48_D=$(g48_proj i)
+  STRIDE_LIVE_REPORTING=0 g48_run "$G48_D" after_doing started
+  STRIDE_LIVE_REPORTING=0 g48_run "$G48_D" after_doing finished
+  assert_eq "48i: STRIDE_LIVE_REPORTING=0 sends nothing and exits 0" "0 0" "$G45_RC $(g45_count)"
+  assert_eq "48i: and writes no attempt file" "0" \
+    "$(find "$G48_D/.stride" -name '.hook-attempt.*' | wc -l | tr -d ' ')"
+  g48_run "$G48_D" after_review started
+  g48_run "$G48_D" after_doing bogus
+  g48_run "$G48_D"
+  g48_run "$G48_D" after_doing finished
+  rm -f "$G48_D/.stride/.heartbeat-claim"
+  g48_run "$G48_D" after_doing started
+  assert_eq "48i: other sections, bad states, no start and no claim send nothing" "0 0" \
+    "$G45_RC $(g45_count)"
+
+  # --- 48j (matrix row 5): a 409 gives the stop message once ---
+  g45_reset
+  G48_D=$(g48_proj j)
+  echo 409 > "$G45_ACT.status"; printf '{"error":"claim_released"}' > "$G45_ACT.body"
+  g45_stamp "$G48_D" 600
+  g48_run "$G48_D" after_doing started
+  assert_eq "48j: the post itself prints nothing" "" "$G48_ALL"
+  g45_run "$G48_D" heartbeat-post
+  assert_eq "48j: the next PostToolUse hands over the stop message" "$G45_STOP_JSON" "$G45_OUT"
+  g45_run "$G48_D" heartbeat-post
+  assert_eq "48j: once" "" "$G45_OUT"
+  g48_run "$G48_D" after_doing failed 1
+  assert_eq "48j: and nothing more is posted for that claim" "1" "$(g45_count)"
+  rm -f "$G45_ACT.status" "$G45_ACT.body"
+
+  # --- 48k: break-it ---
+  G48_SCRIPT="$G48_DIR/broken-number.sh"
+  sed 's/^    \[ "\$_n" -eq "\$_want" \] && { printf/    [ "$_n" -eq 99 ] \&\& { printf/' "$HOOK_SCRIPT" > "$G48_SCRIPT"
+  g45_reset
+  G48_D=$(g48_proj k)
+  if cmp -s "$G48_SCRIPT" "$HOOK_SCRIPT"; then _g48_bk=UNCHANGED; else
+    g48_run "$G48_D" after_doing started; g48_run "$G48_D" after_doing failed 2
+    _g48_bk=$(g48_last 'has("failed_command")'); fi
+  assert_eq "48k: break-it -- without the command lookup no command is named" "false" "$_g48_bk"
+  unset G48_SCRIPT
+
+  kill "$G48_SRV_PID" 2>/dev/null || :
+  wait "$G48_SRV_PID" 2>/dev/null || :
+fi
+
+# --- 48m (matrix row 6): the outcome events are stride's, byte for byte ---
+_g48_ref="$PORT_ROOT/../stride/hooks/stride-hook.sh"
+if [ -f "$_g48_ref" ] && command -v jq > /dev/null 2>&1; then
+  _g48_fns() { awk '/^(stride_hook_outcome_ms|stride_hook_outcome_event|line_continues)\(\) *\{/{f=1} f{print} f && /^}$/{f=0}' "$1"; }
+  _g48_emit() {
+    ( eval "$(_g48_fns "$1")"
+      stride_hook_outcome_event after_doing started 1
+      stride_hook_outcome_event after_doing finished 2 1500
+      stride_hook_outcome_event before_review failed 3 7 true 'echo "a\b"  tail' )
+  }
+  _g48_mine=$(_g48_emit "$HOOK_SCRIPT")
+  assert_eq "48m: started, finished and failed events match stride's bytes" "same" \
+    "$([ -n "$_g48_mine" ] && [ "$_g48_mine" = "$(_g48_emit "$_g48_ref")" ] && echo same || echo differs)"
+else
+  echo "  SKIP: 48m: ../stride or jq is missing"
+fi
+
+# --- 48n: no skill call leans on a variable from an earlier shell call ---
+assert_eq "48n: the hook-outcome calls name the script without \$SKILL_DIR" "0" \
+  "$(cat "$PORT_ROOT/skills/stride-workflow/SKILL.md" "$PORT_ROOT/skills/stride-completing-tasks/SKILL.md" \
+     | grep -c 'SKILL_DIR/\.\./\.\./hooks/stride-hook.sh" hook-outcome')"
+
+# --- 48l: the skills and docs ---
+for _g48_f in skills/stride-workflow/SKILL.md skills/stride-completing-tasks/SKILL.md; do
+  assert_eq "48l: $_g48_f reports both sections' start" "yes" \
+    "$(grep -qF 'hook-outcome after_doing started' "$PORT_ROOT/$_g48_f" \
+       && grep -qF 'hook-outcome before_review started' "$PORT_ROOT/$_g48_f" && echo yes || echo no)"
+done
+assert_contains "48l: the README names the outcome call" "hook-outcome" "$(cat "$PORT_ROOT/README.md")"
+assert_contains "48l: SECURITY.md says the failing command is sent" "200 characters" "$(cat "$PORT_ROOT/SECURITY.md")"
+assert_eq "48l: the CHANGELOG names W3282 with stride W3280 once" "1" \
+  "$(grep -c 'W3282, a port of stride W3280' "$PORT_ROOT/CHANGELOG.md")"
 echo ""
 echo "============================================================"
 echo "  Passed: $PASS"

@@ -80,6 +80,20 @@ a session signal at most once a minute (W3262, a port of stride W3261).
   writes a stop notice.
 - **Opt-out:** the heartbeat's opt-outs turn it off too.
 
+## The hook outcomes
+
+While a task is claimed, `hook-outcome` (W3282, a port of stride W3280) posts
+`after_doing` and `before_review` events to the same activity route, with the
+same headers, hosts, token handling and 2-second limit: `step`, `state`,
+`attempt`, `duration_ms`, `reason_code` `timed_out`, and `failed_command`.
+
+- **The failing command is sent**, as written in `.stride.md`, cut to
+  200 characters on a whole word. The server redacts it before storing it, but
+  redaction cannot catch every secret: keep secrets out of `.stride.md`.
+- **Never command output.** The call takes a section name, a state and a
+  command number; it takes no free text and reads no stdin.
+- **Opt-out:** the heartbeat's opt-outs turn it off too.
+
 ## The step events
 
 While a task is claimed, the hooks post step events (W3331, a port of stride

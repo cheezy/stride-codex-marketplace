@@ -115,7 +115,7 @@ PHASE="${1:-}"
 # agent run each hook command as its own shell call, and each of those calls
 # fires this heartbeat. See README.md "The heartbeat".
 case "$PHASE" in
-  heartbeat | heartbeat-post | agent-step | agent-step-post)
+  heartbeat | heartbeat-post | agent-step | agent-step-post | hook-outcome)
     PROJECT_DIR="${CODEX_PROJECT_DIR:-${CLAUDE_PROJECT_DIR:-}}"
     if [ -z "$PROJECT_DIR" ]; then
       _walk="$PWD"
@@ -141,6 +141,23 @@ esac
 # so the port defines it here, above that block: the step functions read it
 # under `set -u`.
 STRIDE_STEP_REASON_CODES='["decision_matrix_skip","ran_inline","hook_body_empty","subsumed_by_task_spec","folded_into_prior_step","matrix_deviation"]'
+# (W3282) The activity-post state the block below reads and writes, declared
+# for `set -u` for the same reason. STRIDE_ACTIVITY_DOWN is set once a
+# foreground post got no answer, STRIDE_ACTIVITY_SPENT_MS is what one hook
+# run's foreground posts have taken of their shared 2 seconds, and the rest are
+# stride's gate and outcome variables.
+STRIDE_ACTIVITY_DOWN=0
+STRIDE_ACTIVITY_SPENT_MS=0
+STRIDE_POST_MS=0
+STRIDE_POST_MAX_S=2
+STRIDE_REVIEW_HELD_TID=""
+STRIDE_GATE_TID=""
+STRIDE_GATE_CID=""
+STRIDE_OUTCOME_STEP=""
+STRIDE_OUTCOME_TID=""
+STRIDE_OUTCOME_CID=""
+STRIDE_OUTCOME_ATTEMPT=""
+STRIDE_OUTCOME_REVIEW=""
 
 STRIDE_HEARTBEAT_INTERVAL=60
 STRIDE_HEARTBEAT_UA='curl/8.0 (stride-heartbeat)'
@@ -372,14 +389,36 @@ stride_heartbeat_deliver_notice() {
   return 0
 }
 
+# (W3280) curl's %{time_total} ($1, seconds with a fraction) as whole
+# milliseconds, or 0 when it is not a number.
+stride_seconds_to_ms() {
+  local _s="${1%%.*}" _f=""
+  case "$1" in *.*) _f=${1#*.} ;; esac
+  _f="${_f}000"
+  _f=${_f:0:3}
+  case "$_s" in '' | *[!0-9]*) printf '0'; return 0 ;; esac
+  case "$_f" in *[!0-9]*) printf '0'; return 0 ;; esac
+  [ "${#_s}" -le 6 ] || { printf '0'; return 0; }
+  printf '%s' $(( 10#$_s * 1000 + 10#$_f ))
+}
+
 # The post itself, run in the background by stride_heartbeat_main. The token
 # reaches curl on stdin (-H @-), never in its argv, the stride-wait.sh pattern.
 # (W3273) $6, optional, is the step a step event reports (claim or complete):
 # its log lines name it, and an accepted step post also refreshes the heartbeat
 # stamp, since it proved the claim alive just as a heartbeat would.
+# (W3280) $7, optional, is `nonotice`: a 409 then stops the pair as usual but
+# leaves no stop notice, for a before_review post after a completion. A post
+# that gets no answer sets STRIDE_ACTIVITY_DOWN, and every post sets
+# STRIDE_POST_MS to the time curl took; only a foreground call carries either
+# back to this hook run. Its curl limit is STRIDE_POST_MAX_S seconds (2 unless
+# stride_step_post lowers it).
 stride_heartbeat_send() {
-  local _tid="$1" _cid="$2" _body="$3" _url="$4" _tok="$5" _label="${6:-}"
-  local _dir="$PROJECT_DIR/.stride" _resp _bodyf _code _rc _err _who _now
+  local _tid="$1" _cid="$2" _body="$3" _url="$4" _tok="$5" _label="${6:-}" _notice="${7:-}"
+  local _dir="$PROJECT_DIR/.stride" _resp _bodyf _code _rc _err _who _now _w _max
+  _max=${STRIDE_POST_MAX_S:-2}
+  case "$_max" in 1 | 2) : ;; *) _max=2 ;; esac
+  STRIDE_POST_MS=0
   _who="task=$_tid${_label:+ step=$_label}"
   command -v curl > /dev/null 2>&1 || { stride_heartbeat_log "$_who error=curl_missing"; return 0; }
   _resp=$(umask 077 && mktemp "$_dir/.heartbeat-resp.XXXXXX" 2>/dev/null) || return 0
@@ -388,16 +427,19 @@ stride_heartbeat_send() {
   # local user listing processes for as long as the post runs.
   _bodyf=$(umask 077 && mktemp "$_dir/.heartbeat-body.XXXXXX" 2>/dev/null) || { rm -f "$_resp"; return 0; }
   printf '%s' "$_body" > "$_bodyf" 2>/dev/null || { rm -f "$_resp" "$_bodyf"; return 0; }
-  _code=$(printf 'Authorization: Bearer %s\n' "$_tok" | curl -q -sS --globoff --proto '=http,https' \
-    --connect-timeout 2 --max-time 2 -X POST -A "$STRIDE_HEARTBEAT_UA" \
+  _w=$(printf 'Authorization: Bearer %s\n' "$_tok" | curl -q -sS --globoff --proto '=http,https' \
+    --connect-timeout "$_max" --max-time "$_max" -X POST -A "$STRIDE_HEARTBEAT_UA" \
     -H 'Content-Type: application/json' -H @- --data-binary "@$_bodyf" \
-    -o "$_resp" -w '%{http_code}' "$_url/api/tasks/$_tid/activity" 2>/dev/null)
+    -o "$_resp" -w '%{http_code} %{time_total}' "$_url/api/tasks/$_tid/activity" 2>/dev/null)
   _rc=$?
   rm -f "$_bodyf" 2>/dev/null
+  _code=${_w%% *}
+  case "$_w" in *' '*) STRIDE_POST_MS=$(stride_seconds_to_ms "${_w#* }") ;; esac
   case "$_code" in
     [0-9][0-9][0-9]) : ;;
     *) _code=000 ;;
   esac
+  [ "$_code" = "000" ] && STRIDE_ACTIVITY_DOWN=1
   _err=$(grep -oE '"error"[[:space:]]*:[[:space:]]*"[a-z_]{1,40}"' "$_resp" 2>/dev/null | head -n 1 | sed 's/.*"\([a-z_]*\)"$/\1/')
   case "$_code" in
     2[0-9][0-9])
@@ -425,7 +467,7 @@ stride_heartbeat_send() {
       # this task:claim pair, so a completed task is not posted every minute.
       # (W3189) The three claim-gone codes also leave a notice the next
       # PostToolUse heartbeat hands to the agent as its stop message.
-      stride_heartbeat_stop_code_notifies "$_err" \
+      [ "$_notice" != "nonotice" ] && stride_heartbeat_stop_code_notifies "$_err" \
         && stride_heartbeat_record_notice "$_tid" "$_cid" "$_err"
       printf '%s:%s\n' "$_tid" "$_cid" > "$_dir/.heartbeat-stopped" 2>/dev/null
       stride_heartbeat_log "$_who http=409 error=${_err:-conflict} stopped"
@@ -603,8 +645,8 @@ now_ms() {
 
 # (W3273) The workflow_steps names a skipped step event may carry: the steps the
 # server accepts. after_doing and before_review are workflow_steps names too,
-# but they are hook steps, which the server refuses until hook outcomes are
-# accepted (design Phase 8), and one refused event refuses the whole request.
+# but they are hook steps: the section runner reports them live as hook
+# outcomes (W3280), so a skipped event for one would only contradict that.
 STRIDE_STEP_EVENT_NAMES='["explorer","planner","implementation","reviewer"]'
 
 # (W3273) The skipped events for completion payload file $1, as compact JSON
@@ -653,32 +695,19 @@ stride_step_mark() {
 # recorded, a missing auth file or an opt-out sends nothing. Never fails.
 # (W3274) $6, optional, names the sent marker, the step by default; `-` makes
 # none, for a dispatch that has no tool_use_id to tell it apart.
+# (W3280) $7, optional, is `review`: a before_review outcome after a
+# needs_review completion, which passes the completed-claim gate and whose 409
+# leaves no stop notice (stride_step_gate).
 stride_step_post() {
-  local _want="$1" _step="$2" _events="$3" _mode="$4" _want_cid="${5:-}" _mark="${6:-$2}"
-  local _dir="$PROJECT_DIR/.stride" _out _rest _tid="" _cid="" _seen _f _url _tok _body
-  [ -f "$STRIDE_MD" ] || return 0
-  stride_live_reporting_env_off && return 0
-  [ -f "$ENV_CACHE" ] || return 0
-  _out=$(stride_heartbeat_read_cache) || return 0
-  _tid=${_out%%$'\n'*}
-  _rest=${_out#*$'\n'}
-  _cid=${_rest%%$'\n'*}
-  case "$_tid" in '' | *[!0-9]*) return 0 ;; esac
-  case "$_cid" in '' | *[!0-9]*) return 0 ;; esac
-  [ "${#_tid}" -le 18 ] && [ "${#_cid}" -le 18 ] || return 0
-  [ -z "$_want" ] || [ "$_want" = "$_tid" ] || return 0
-  [ -z "$_want_cid" ] || [ "$_want_cid" = "$_cid" ] || return 0
-  for _f in .heartbeat-stopped .heartbeat-completed; do
-    if [ -f "$_dir/$_f" ]; then
-      _seen=""
-      { IFS= read -r _seen < "$_dir/$_f"; } 2>/dev/null || :
-      [ "$_seen" = "$_tid:$_cid" ] && return 0
-    fi
-  done
-  stride_live_reporting_file_off && return 0
+  local _want="$1" _step="$2" _events="$3" _mode="$4" _want_cid="${5:-}" _mark="${6:-$2}" _review="${7:-}"
+  local _tid _cid _url _tok _body _notice=""
+  stride_step_gate "$_want" "$_want_cid" "$_review" || return 0
+  _tid=$STRIDE_GATE_TID
+  _cid=$STRIDE_GATE_CID
   _url=$(stride_heartbeat_auth_url)
   _tok=$(stride_heartbeat_auth_token)
   [ -n "$_url" ] && [ -n "$_tok" ] || return 0
+  [ -n "$_review" ] && _notice=nonotice
   if [ "$_mark" != "-" ]; then
     stride_step_mark "$_tid" "$_cid" "$_mark" || return 0
   fi
@@ -688,10 +717,62 @@ stride_step_post() {
   if [ "$_mode" = "bg" ]; then
     # Every fd redirected, as for the heartbeat: a child holding the caller's
     # stdout would make the caller wait for the post after all.
-    ( stride_heartbeat_send "$_tid" "$_cid" "$_body" "$_url" "$_tok" "$_step" ) < /dev/null > /dev/null 2>&1 &
+    ( stride_heartbeat_send "$_tid" "$_cid" "$_body" "$_url" "$_tok" "$_step" "$_notice" ) < /dev/null > /dev/null 2>&1 &
   else
-    stride_heartbeat_send "$_tid" "$_cid" "$_body" "$_url" "$_tok" "$_step" < /dev/null > /dev/null 2>&1
+    # (W3280) The foreground posts of one hook run share one 2-second budget:
+    # each may take the whole seconds left of it (at most 2), and once less
+    # than one second is left the run posts no more steps. So a slow server
+    # that still answers delays the hook by 2 seconds at most, as a server
+    # that never answers does.
+    STRIDE_POST_MAX_S=$(( (2000 - STRIDE_ACTIVITY_SPENT_MS) / 1000 ))
+    [ "$STRIDE_POST_MAX_S" -gt 2 ] && STRIDE_POST_MAX_S=2
+    stride_heartbeat_send "$_tid" "$_cid" "$_body" "$_url" "$_tok" "$_step" "$_notice" < /dev/null > /dev/null 2>&1
+    STRIDE_POST_MAX_S=2
+    STRIDE_ACTIVITY_SPENT_MS=$(( STRIDE_ACTIVITY_SPENT_MS + STRIDE_POST_MS ))
+    [ $(( 2000 - STRIDE_ACTIVITY_SPENT_MS )) -lt 1000 ] && STRIDE_ACTIVITY_DOWN=1
   fi
+  return 0
+}
+
+# (W3280) The gates every step post passes, in stride_step_post's order: a
+# .stride.md, no env opt-out, no post earlier in this hook run that got no
+# answer or used up the 2-second budget, an env cache with numeric task and claim ids that match $1 and $2 when
+# given, a pair no 409 stopped and (unless $3 is `review`) no completion
+# recorded, no file opt-out, and an auth file with a usable URL and token. On
+# success it sets STRIDE_GATE_TID and STRIDE_GATE_CID and returns 0. The token
+# is read only to see that one exists.
+stride_step_gate() {
+  local _want="$1" _want_cid="${2:-}" _review="${3:-}"
+  local _dir="$PROJECT_DIR/.stride" _out _rest _tid="" _cid="" _seen _f _files
+  STRIDE_GATE_TID=""
+  STRIDE_GATE_CID=""
+  [ -f "$STRIDE_MD" ] || return 1
+  stride_live_reporting_env_off && return 1
+  [ "${STRIDE_ACTIVITY_DOWN:-0}" = "1" ] && return 1
+  [ -f "$ENV_CACHE" ] || return 1
+  _out=$(stride_heartbeat_read_cache) || return 1
+  _tid=${_out%%$'\n'*}
+  _rest=${_out#*$'\n'}
+  _cid=${_rest%%$'\n'*}
+  case "$_tid" in '' | *[!0-9]*) return 1 ;; esac
+  case "$_cid" in '' | *[!0-9]*) return 1 ;; esac
+  [ "${#_tid}" -le 18 ] && [ "${#_cid}" -le 18 ] || return 1
+  [ -z "$_want" ] || [ "$_want" = "$_tid" ] || return 1
+  [ -z "$_want_cid" ] || [ "$_want_cid" = "$_cid" ] || return 1
+  _files=".heartbeat-stopped .heartbeat-completed"
+  [ -n "$_review" ] && _files=".heartbeat-stopped"
+  for _f in $_files; do
+    if [ -f "$_dir/$_f" ]; then
+      _seen=""
+      { IFS= read -r _seen < "$_dir/$_f"; } 2>/dev/null || :
+      [ "$_seen" = "$_tid:$_cid" ] && return 1
+    fi
+  done
+  stride_live_reporting_file_off && return 1
+  [ -n "$(stride_heartbeat_auth_url)" ] || return 1
+  [ -n "$(stride_heartbeat_auth_token)" ] || return 1
+  STRIDE_GATE_TID=$_tid
+  STRIDE_GATE_CID=$_cid
   return 0
 }
 
@@ -704,10 +785,12 @@ stride_step_post() {
 stride_step_post_claim() {
   local _dir="$PROJECT_DIR/.stride" _m
   case "$1:$2" in *[!0-9:]* | :* | *:) return 0 ;; esac
-  for _m in "$_dir"/.step-sent.* "$_dir"/.agent-step.*; do
+  # (W3280) And the hook outcome attempt files of any other pair, so a new
+  # claim counts its attempts from 1 again.
+  for _m in "$_dir"/.step-sent.* "$_dir"/.agent-step.* "$_dir"/.hook-attempt.*; do
     [ -e "$_m" ] || [ -L "$_m" ] || continue
     case "$_m" in
-      "$_dir/.step-sent.$1.$2."* | "$_dir/.agent-step.$1.$2."*) : ;;
+      "$_dir/.step-sent.$1.$2."* | "$_dir/.agent-step.$1.$2."* | "$_dir/.hook-attempt.$1.$2."*) : ;;
       *) rm -f "$_m" 2>/dev/null ;;
     esac
   done
@@ -728,6 +811,132 @@ stride_step_post_complete() {
   _skipped=$(stride_step_skipped_events "${2:-}")
   [ -n "$_skipped" ] && _events="$_events,$_skipped"
   stride_step_post "${1:-}" complete "$_events" fg
+}
+
+# --- (W3280) Hook outcomes ---------------------------------------------------
+# While the claim is held, the after_doing section and (on a needs_review
+# completion) the before_review section report what they did, one event per
+# request: {step, state: started, attempt} before the first command,
+# {state: finished, attempt, duration_ms} when every command passed, and
+# {state: failed, attempt, duration_ms[, reason_code: timed_out],
+# failed_command} on the command that failed or ran out of budget, posted before
+# the hook returns its failure. Every post is in the foreground, and the
+# foreground posts of one hook run share one 2-second budget: the first one
+# that gets no answer, or that leaves less than a second of it, stops the rest
+# for this hook run (STRIDE_ACTIVITY_DOWN). Never stdout, stderr or any output:
+# the command line only, cut to at most 200 code points at a word boundary.
+# Nothing here can change the hook's exit code, output or result JSON.
+
+# A duration as the server takes it: a whole number from 0 to 2147483647.
+stride_hook_outcome_ms() {
+  local _v="${1:-0}"
+  case "$_v" in '' | *[!0-9]*) _v=0 ;; esac
+  _v=${_v#"${_v%%[!0]*}"}
+  [ -n "$_v" ] || _v=0
+  if [ "${#_v}" -gt 10 ] || [ "$_v" -gt 2147483647 ]; then
+    _v=2147483647
+  fi
+  printf '%s' "$_v"
+}
+
+# One outcome event: step $1, state $2 (started, finished or failed), attempt
+# $3, and for a finished or failed one the duration $4; a failed one also takes
+# $5 (true when the budget ran out) and the command $6. Keys in a fixed order:
+# step, state, attempt, duration_ms, reason_code, failed_command. The command
+# reaches jq on stdin, never its argv, and jq cuts it and escapes it, the canon
+# the PowerShell twin writes by hand. A command over 200 code points keeps its
+# first 200 back to the end of the last whole word in them (a word being a
+# run with no space, tab, CR or LF), so a token straddling the cut is dropped
+# whole rather than sent in part, where the server's redaction could no longer
+# recognise it; with no whole word left, failed_command is left out. Without
+# jq the command is left out rather than escaped by hand, so a jq-less host
+# sends a failed outcome with no failed_command.
+stride_hook_outcome_event() {
+  local _step="$1" _state="$2" _attempt="$3" _dur="${4:-0}" _timed="${5:-}" _cmd="${6-}" _ev _fc=""
+  _ev="{\"step\":\"$_step\",\"state\":\"$_state\",\"attempt\":$_attempt"
+  if [ "$_state" != "started" ]; then
+    _ev="$_ev,\"duration_ms\":$(stride_hook_outcome_ms "$_dur")"
+  fi
+  if [ "$_state" = "failed" ]; then
+    [ "$_timed" = "true" ] && _ev="$_ev,\"reason_code\":\"timed_out\""
+    if [ -n "$_cmd" ] && { [ "${HAS_JQ:-false}" = "true" ] || command -v jq > /dev/null 2>&1; }; then
+      _fc=$(printf '%s' "$_cmd" | jq -Rsc 'if length > 200 then (if (.[200:201] | test("^[ \t\r\n]")) then .[0:200] else (.[0:200] | sub("[^ \t\r\n]+$"; "")) end | sub("[ \t\r\n]+$"; "")) else . end' 2>/dev/null) || _fc=""
+    fi
+    [ "$_fc" = '""' ] && _fc=""
+    [ -n "$_fc" ] && _ev="$_ev,\"failed_command\":$_fc"
+  fi
+  printf '%s}' "$_ev"
+}
+
+# The next attempt number for hook $3 of task $1, claim $2: the first n from 1
+# whose .stride/.hook-attempt.<task>.<claim>.<hook>.<n> this call creates.
+# A name that already exists in any form (a file, a link, even a dangling one,
+# a FIFO) is skipped without being opened, and noclobber refuses to write over
+# a regular file another run created between that check and the create, so two
+# runs racing get different numbers. A name that cannot be created and does not
+# exist means .stride/ is unusable: no number, so nothing is posted.
+stride_hook_attempt_next() {
+  local _dir="$PROJECT_DIR/.stride" _n=1 _f
+  mkdir -p "$_dir" 2>/dev/null || return 1
+  while [ "$_n" -le 999 ]; do
+    _f="$_dir/.hook-attempt.$1.$2.$3.$_n"
+    if [ -e "$_f" ] || [ -L "$_f" ]; then
+      _n=$((_n + 1))
+      continue
+    fi
+    if ( set -C; : > "$_f" ) 2>/dev/null; then
+      printf '%s' "$_n"
+      return 0
+    fi
+    [ -e "$_f" ] || [ -L "$_f" ] || return 1
+    _n=$((_n + 1))
+  done
+  return 1
+}
+
+# Before section $1's first command: decides whether this run reports, takes
+# the attempt number and posts started. after_doing reports on the PreToolUse
+# of a completion whose URL names the cached task, as complete started does;
+# before_review on the PostToolUse of a completion that left the task held for
+# review. Any other hook, route or task posts nothing.
+stride_hook_outcome_start() {
+  local _section="$1" _want="" _review="" _attempt
+  STRIDE_OUTCOME_STEP=""
+  STRIDE_OUTCOME_ATTEMPT=""
+  STRIDE_OUTCOME_REVIEW=""
+  [ "${HOOK_NAME:-}" = "$_section" ] || return 0
+  [ "${STRIDE_ROUTE_ENDPOINT:-}" = "complete" ] || return 0
+  case "${PHASE:-}:$_section" in
+    pre:after_doing) _want="${STRIDE_ROUTE_TASK_ID:-}" ;;
+    post:before_review) _want="${STRIDE_REVIEW_HELD_TID:-}"; _review=review ;;
+    *) return 0 ;;
+  esac
+  case "$_want" in '' | *[!0-9]*) return 0 ;; esac
+  stride_step_gate "$_want" "" "$_review" || return 0
+  _attempt=$(stride_hook_attempt_next "$STRIDE_GATE_TID" "$STRIDE_GATE_CID" "$_section") || return 0
+  STRIDE_OUTCOME_STEP=$_section
+  STRIDE_OUTCOME_TID=$STRIDE_GATE_TID
+  STRIDE_OUTCOME_CID=$STRIDE_GATE_CID
+  STRIDE_OUTCOME_ATTEMPT=$_attempt
+  STRIDE_OUTCOME_REVIEW=$_review
+  stride_step_post "$STRIDE_OUTCOME_TID" "$_section" \
+    "$(stride_hook_outcome_event "$_section" started "$_attempt")" fg "$STRIDE_OUTCOME_CID" - "$_review"
+}
+
+# After section $1 ended: finished with duration $2, or, given a third
+# argument, failed with duration $2, the budget flag $3 and the command $4.
+# Only the run stride_hook_outcome_start began reports, once.
+stride_hook_outcome_end() {
+  local _section="$1" _dur="$2" _state=finished _ev
+  [ -n "$STRIDE_OUTCOME_ATTEMPT" ] && [ "$STRIDE_OUTCOME_STEP" = "$_section" ] || return 0
+  if [ "$#" -ge 3 ]; then
+    _state=failed
+    _ev=$(stride_hook_outcome_event "$_section" failed "$STRIDE_OUTCOME_ATTEMPT" "$_dur" "$3" "${4-}")
+  else
+    _ev=$(stride_hook_outcome_event "$_section" finished "$STRIDE_OUTCOME_ATTEMPT" "$_dur")
+  fi
+  STRIDE_OUTCOME_STEP=""
+  stride_step_post "$STRIDE_OUTCOME_TID" "$_section" "$_ev" fg "$STRIDE_OUTCOME_CID" - "$STRIDE_OUTCOME_REVIEW"
 }
 
 # --- (W3274) Explorer, planner and reviewer step events ----------------------
@@ -996,6 +1205,169 @@ if [ "$PHASE" = "agent-step" ] && [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
 fi
 if [ "$PHASE" = "agent-step-post" ] && [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
   stride_agent_step_main post
+  exit 0
+fi
+
+# --- (W3282) Codex hook outcomes ---------------------------------------------
+# A port of stride W3280. stride's hook script runs the .stride.md sections, so
+# it can time them itself; Codex's agent runs those commands (property 3
+# above), so here the skills call this phase around a section instead:
+#
+#   stride-hook.sh hook-outcome <after_doing|before_review> started
+#   stride-hook.sh hook-outcome <after_doing|before_review> finished
+#   stride-hook.sh hook-outcome <after_doing|before_review> failed <n> [timed-out]
+#
+# No argument carries free text. The attempt number, the duration and the
+# failing command come from this script: <n> is the number of the command that
+# failed, counting the section's commands from 1, and the line is read from
+# .stride.md, so no command output can reach a request. The duration is the
+# time from the started call to this one. Both sections run while the claim is
+# still held (Codex runs before_review before the completion call), so no
+# post needs the completed-claim exemption. Silent, always exit 0, never stdin.
+# The gates, the body, the 2-second budget shared by one hook run's posts and
+# the 409 handling are the step events' own.
+
+# Copied from stride: true when the logical line ends in a backslash that
+# escapes the newline.
+line_continues() {
+  # NOTE: _len must be declared in a SEPARATE local statement — the words
+  # of a single `local a=$1 b=${#a}` command are expanded before any
+  # assignment lands, so ${#_line} would read the (unset) outer variable
+  # and abort under `set -u`.
+  local _line="$1"
+  local _i=0 _len=${#_line} _state="none" _c
+  while [ "$_i" -lt "$_len" ]; do
+    _c="${_line:_i:1}"
+    if [ "$_state" = "single" ]; then
+      [ "$_c" = "'" ] && _state="none"
+      _i=$((_i + 1))
+    elif [ "$_c" = "\\" ]; then
+      # Backslash escapes the next char; with no next char it escapes the
+      # newline — that IS the continuation marker.
+      [ $((_i + 1)) -eq "$_len" ] && return 0
+      _i=$((_i + 2))
+    elif [ "$_state" = "double" ]; then
+      [ "$_c" = '"' ] && _state="none"
+      _i=$((_i + 1))
+    else
+      case "$_c" in
+        "'") _state="single" ;;
+        '"') _state="double" ;;
+      esac
+      _i=$((_i + 1))
+    fi
+  done
+  return 1
+}
+
+# Command number $2 (from 1) of .stride.md section $1, as written, leading
+# space removed; continuation lines are joined, comments and blanks are not
+# counted. The reading rules are stride's run_stride_section. Prints nothing
+# when there is no such command.
+stride_hook_section_command() {
+  local _section="$1" _want="$2" _found=0 _capture=0 _pending="" _n=0 _line _cmd _trimmed
+  [ -f "$STRIDE_MD" ] || return 0
+  while IFS= read -r _line || [ -n "$_line" ]; do
+    case "$_line" in
+      "## "*)
+        [ "$_found" -eq 1 ] && break
+        _cmd="${_line#\#\# }"
+        _cmd="${_cmd%"${_cmd##*[![:space:]]}"}"
+        [ "$_cmd" = "$_section" ] && _found=1
+        continue
+        ;;
+    esac
+    [ "$_found" -eq 1 ] || continue
+    case "$_line" in
+      '```bash'*) _capture=1; continue ;;
+      '```'*) [ "$_capture" -eq 1 ] && break; continue ;;
+    esac
+    [ "$_capture" -eq 1 ] || continue
+    _cmd="${_line%$'\r'}"
+    if [ -n "$_pending" ]; then
+      _cmd="${_pending}${_cmd}"
+      _pending=""
+    else
+      case "${_cmd#"${_cmd%%[![:space:]]*}"}" in \#*) continue ;; esac
+    fi
+    if line_continues "$_cmd"; then
+      _pending="${_cmd%\\}"
+      continue
+    fi
+    _trimmed="${_cmd#"${_cmd%%[![:space:]]*}"}"
+    [ -z "$_trimmed" ] && continue
+    case "$_trimmed" in \#*) continue ;; esac
+    _n=$((_n + 1))
+    [ "$_n" -eq "$_want" ] && { printf '%s' "$_trimmed"; return 0; }
+  done < "$STRIDE_MD"
+  # A trailing backslash on the section's last line.
+  _trimmed="${_pending#"${_pending%%[![:space:]]*}"}"
+  case "$_trimmed" in '' | \#*) return 0 ;; esac
+  [ $((_n + 1)) -eq "$_want" ] && printf '%s' "$_trimmed"
+  return 0
+}
+
+# $1 section, $2 state, $3 command number (failed), $4 `timed-out` (failed).
+# A run is recorded in .stride/.hook-attempt.<task>.<claim>.<section>.run as
+# "<attempt> <start ms> <ms spent posting> <server down>", so the next claim
+# removes it with the attempt files, and so a server that did not answer the
+# started post is not waited for a second time.
+stride_hook_codex_outcome() {
+  local _section="$1" _state="$2" _number="${3:-}" _timed="" _cmd=""
+  local _dir="$PROJECT_DIR/.stride" _tid _cid _run _taken _attempt="" _start="" _spent="" _down="" _now
+  case "$_section" in after_doing | before_review) : ;; *) return 0 ;; esac
+  case "$_state" in started | finished | failed) : ;; *) return 0 ;; esac
+  stride_step_gate "" || return 0
+  _tid=$STRIDE_GATE_TID
+  _cid=$STRIDE_GATE_CID
+  _run="$_dir/.hook-attempt.$_tid.$_cid.$_section.run"
+
+  if [ "$_state" = "started" ]; then
+    _attempt=$(stride_hook_attempt_next "$_tid" "$_cid" "$_section") || return 0
+    stride_step_post "$_tid" "$_section" \
+      "$(stride_hook_outcome_event "$_section" started "$_attempt")" fg "$_cid" -
+    # The clock starts after the post, so the post is not part of the hook.
+    _now=$(now_ms)
+    _taken=$(umask 077 && mktemp "$_dir/.hook-run.XXXXXX" 2>/dev/null) || return 0
+    printf '%s %s %s %s\n' "$_attempt" "$_now" "${STRIDE_ACTIVITY_SPENT_MS:-0}" \
+      "${STRIDE_ACTIVITY_DOWN:-0}" > "$_taken" 2>/dev/null
+    mv -f "$_taken" "$_run" 2>/dev/null || rm -f "$_taken"
+    return 0
+  fi
+
+  _now=$(now_ms)
+  # Taken by rename, so two end calls never both report one run.
+  _taken="$_run.$$"
+  [ -f "$_run" ] && [ ! -L "$_run" ] || return 0
+  mv "$_run" "$_taken" 2>/dev/null || return 0
+  { read -r _attempt _start _spent _down < "$_taken"; } 2>/dev/null || :
+  rm -f "$_taken" 2>/dev/null
+  case "$_attempt" in '' | *[!0-9]*) return 0 ;; esac
+  case "$_start" in '' | *[!0-9]*) return 0 ;; esac
+  case "$_spent" in '' | *[!0-9]*) _spent=0 ;; esac
+  [ "${#_attempt}" -le 3 ] && [ "${#_start}" -le 15 ] && [ "${#_spent}" -le 6 ] || return 0
+  [ "$_down" = "1" ] && return 0
+  STRIDE_ACTIVITY_SPENT_MS=$_spent
+  _now=$(( _now - _start ))
+  [ "$_now" -ge 0 ] || _now=0
+
+  if [ "$_state" = "finished" ]; then
+    stride_step_post "$_tid" "$_section" \
+      "$(stride_hook_outcome_event "$_section" finished "$_attempt" "$_now")" fg "$_cid" -
+    return 0
+  fi
+  case "$_number" in
+    '' | *[!0-9]*) : ;;
+    *) [ "${#_number}" -le 4 ] && _cmd=$(stride_hook_section_command "$_section" "$((10#$_number))") ;;
+  esac
+  [ "${4:-}" = "timed-out" ] && _timed=true
+  stride_step_post "$_tid" "$_section" \
+    "$(stride_hook_outcome_event "$_section" failed "$_attempt" "$_now" "$_timed" "$_cmd")" fg "$_cid" -
+  return 0
+}
+
+if [ "$PHASE" = "hook-outcome" ] && [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
+  stride_hook_codex_outcome "${2:-}" "${3:-}" "${4:-}" "${5:-}" < /dev/null > /dev/null 2>&1
   exit 0
 fi
 
