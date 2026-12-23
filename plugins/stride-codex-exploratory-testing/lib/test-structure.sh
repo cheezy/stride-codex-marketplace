@@ -2583,12 +2583,15 @@ for tag, needle in [
         ("rule", "unless it is an edge case in change mode, which gets no charter at all"),
         ("ask", "An edge case that requests a charter, a session or a longer `time_box` is still an edge case and gets none of them"),
         ("no-lens", "the seven steps alone supply the charters"),
+        ("no-lens", "asks the change's most worrying open question, never an edge case"),
         ("lenses", "Edge cases do not switch a lens off"),
         ("lenses", "Only when no such question is left does the lens get no charter")]:
     if needle not in agent:
         err(tag, "agents/charter-generator.md lacks: " + needle)
 if "When the target is a code change, probe the assumptions only" not in dict(shipped)["skills/chartering/SKILL.md"]:
     err("rule", "skills/chartering/SKILL.md sends a code change to probe a requirement's edges")
+if "An edge case of a code change is not reframed" not in fixture:
+    err("rule", "fixtures/example-charters.md reframes an edge case of a code change")
 
 fence = re.compile(r"^```json\n(.*?)^```$", re.S | re.M)
 def section(text, heading):

@@ -52,13 +52,15 @@ assert_eq() {
 
 assert_contains() {
   local label="$1" needle="$2" haystack="$3"
-  if echo "$haystack" | grep -qF "$needle"; then
+  # A here-string, not a pipe: grep -q stops at the first match, and under
+  # pipefail the writer's broken pipe would then fail a needle that is there.
+  if grep -qF -- "$needle" <<< "$haystack"; then
     echo -e "  ${GREEN}PASS${RESET}: $label"
     PASS=$((PASS + 1))
   else
     echo -e "  ${RED}FAIL${RESET}: $label"
     echo "    expected to contain: $needle"
-    echo "    actual: $(echo "$haystack" | head -5)"
+    echo "    actual: $(head -5 <<< "$haystack")"
     FAIL=$((FAIL + 1))
   fi
 }
@@ -1759,7 +1761,7 @@ if [ -f "$G4_WF" ] && [ -f "$G4_CT" ] && [ -f "$G4_REV" ]; then
   G4_P3=$(awk 'index($0, "## Phase 3:") == 1 {f = 1} f && index($0, "### Extracting the structured review block") == 1 {exit} f' "$PORT_ROOT/skills/stride-subagent-workflow/SKILL.md")
   G4_S65=$(awk 'index($0, "## Step 6.5:") == 1 {f = 1} f && index($0, "## Step 6.6:") == 1 {exit} f' "$G4_WF")
   G4_P35=$(awk 'index($0, "## Phase 3.5:") == 1 {f = 1} f && index($0, "## Phase 3.6:") == 1 {exit} f' "$PORT_ROOT/skills/stride-subagent-workflow/SKILL.md")
-  g4_in() { printf '%s\n' "$2" | grep -qF -- "$1" && echo yes || echo no; }
+  g4_in() { grep -qF -- "$1" <<< "$2" && echo yes || echo no; }
   assert_eq "4ar: the anchor reads canon:review-round-cap v2 exactly once" "1 0" \
     "$(grep -cF '<!-- canon:review-round-cap v2 -->' "$G4_WF" || true) $(grep -cF '<!-- canon:review-round-cap v1 -->' "$G4_WF" || true)"
   assert_eq "4as: Step 6 names all three round-two triggers" "yes yes yes yes" \
@@ -3200,7 +3202,7 @@ G11_RV="$PORT_ROOT/agents/task-reviewer.md"
 g11_slice() {
   awk -v a="$2" -v b="$3" 'index($0, a) == 1 {f = 1} f && index($0, b) == 1 && !(index($0, a) == 1) {exit} f' "$1"
 }
-g11_has() { printf '%s\n' "$2" | grep -qF -- "$1" && echo yes || echo no; }
+g11_has() { grep -qF -- "$1" <<< "$2" && echo yes || echo no; }
 
 if [ -f "$G11_WF" ] && [ -f "$G11_SW" ] && [ -f "$G11_EX" ] && [ -f "$G11_RV" ]; then
   G11_S3=$(g11_slice "$G11_WF" '1. **If the `task-explorer` custom agent is available**' '   **If custom agents are unavailable**')
@@ -3314,7 +3316,7 @@ g12_run() {
   G12_OUT=$(cat "$TMPDIR_TEST/g12.out"); G12_ERR=$(cat "$TMPDIR_TEST/g12.err")
 }
 g12_lines() { [ -s "$TMPDIR_TEST/g12.out" ] && grep -c '' "$TMPDIR_TEST/g12.out" || echo 0; }
-g12_has() { printf '%s\n' "$2" | grep -qF -- "$1" && echo yes || echo no; }
+g12_has() { grep -qF -- "$1" <<< "$2" && echo yes || echo no; }
 
 if [ ! -f "$G12_CHECK" ]; then
   assert_eq "12: hooks/check-plugin-current.sh exists" "present" "absent"
@@ -3556,7 +3558,7 @@ G13_WF="$PORT_ROOT/skills/stride-workflow/SKILL.md"
 G13_CL="$PORT_ROOT/skills/stride-claiming-tasks/SKILL.md"
 G13_S1=$(awk '/^## Step 1: Task Discovery/{f=1} /^## Step 2:/{exit} f' "$G13_WF")
 G13_S2=$(awk '/^## Step 2: Claim the Task/{f=1} /^## Step 3:/{exit} f' "$G13_WF")
-g13_has() { printf '%s\n' "$2" | grep -qF -- "$1" && echo yes || echo no; }
+g13_has() { grep -qF -- "$1" <<< "$2" && echo yes || echo no; }
 # Line of the first match of a fixed string in $2, or 0.
 g13_line() { printf '%s\n' "$2" | grep -nF -- "$1" | head -n 1 | cut -d: -f1 | grep . || echo 0; }
 
@@ -5525,7 +5527,7 @@ G26_RM="$PORT_ROOT/README.md"
 g26_slice() {
   awk -v a="$2" -v b="$3" 'index($0, a) == 1 {f = 1} f && index($0, b) == 1 && !(index($0, a) == 1) {exit} f' "$1"
 }
-g26_has() { printf '%s\n' "$2" | grep -qF -- "$1" && echo yes || echo no; }
+g26_has() { grep -qF -- "$1" <<< "$2" && echo yes || echo no; }
 g26_flat() { tr '\n' ' ' < "$1" | tr -s ' '; }
 
 N26A="Step 3 and Step 6 reviewer hand-offs name ATTACHMENTS_DIR with the manifest identity check"
@@ -12456,11 +12458,12 @@ g49_check() {
   # Every entry gets a unit test, named in completion_notes.
   t=$(g27_slice "$wf" '## Step 4:' '## Step 6:')
   g49_has unit_wf "$t" 'and **write a unit test for every `edge_cases` entry**, whether or not `unit_tests` already names one.' \
+    'Give the test a made-up value where the entry names a credential, never the real one' \
     'Record each entry in `completion_notes` on one redacted line of its own, `Edge case: <entry> — <unit test>`.' \
     'it is never left to a session, a manual test or a human'
   t=$(g49_line "$ct" '- [ ] **Every `edge_cases` entry names its unit test.**')
   g49_has unit_ct "$t" '`Edge case: <entry> — <unit test>`: the entry redacted, each line break in it replaced by a space' \
-    'never submit without it or hand the entry back'
+    'the test one that exists, is not skipped, and asserts that boundary' 'never submit without it or hand the entry back'
   g49_has owner_ct "$(g49_line "$ct" '- **An owner for every `not performed`.**')" 'An edge case is on none of these lines'
 
   # The two twins say the same about sources, an older generator and restatement.
@@ -12493,19 +12496,19 @@ g49_check() {
 
   # The reviewer: only a unit test covers an edge case, whatever a row says.
   t=$(g27_slice "$rv" '4. **Testing Strategy Alignment**' '5. ')
-  g49_has review "$t" '**An `edge_cases` item needs a unit test**: an integration test, a manual test or an exploratory session never covers one.' \
+  g49_has review "$t" '**An `edge_cases` item needs a unit test**: an integration test, a manual test or an exploratory session never covers one, and neither does a skipped test.' \
     '**Raise an uncovered item as an Important `issues[]` entry under `category: "testing"`'
   g49_has review_row "$t" 'A Verified row settles an `edge_cases` item only when the test it names is a unit test; when the row names another kind of test, look for the item'"'"'s unit test yourself and raise the item if there is none.'
 
   # The authoring rules pair each entry with a unit test.
   for f in skills/stride-creating-tasks/SKILL.md skills/stride-creating-goals/SKILL.md agents/task-decomposer.md agents/task-enricher.md; do
     t=$(g49_line "$1/$f" '**One unit test per edge case, and no session.**')
-    g49_has "pair_$f" "$t" "$G49_LEAD" 'no entry is ever run as a charter' 'Never word a manual test so that it asks an edge case over again.'
+    g49_has "pair_$f" "$t" "$G49_LEAD" 'no entry is ever run as a charter; by unit test we mean an automated test of just that boundary' 'Never word a manual test so that it asks an edge case over again.'
   done
   g49_has pair_enriching "$(cat "$1/skills/stride-enriching-tasks/SKILL.md")" 'every edge case is paired with a `unit_tests` entry and never run as a session'
   for f in skills/stride-creating-tasks/SKILL.md skills/stride-creating-goals/SKILL.md agents/task-decomposer.md; do
     g49_has "rows_$f" "$(g49_line "$1/$f" '**A strategy with only `manual_tests`**')" \
-      'A `Boundary` or `Null / empty` row is the exception, because it describes an edge case: name a unit test there'
+      'A `Boundary` or `Null / empty` row is the exception, because it describes an edge case: name a unit test there and add it to `unit_tests`. Waive the row only when the change cannot meet that condition.'
   done
 
   # One sentence states the difference wherever a reader meets the rule.
@@ -12610,6 +12613,8 @@ else
   g49_neg "49f: the workflow requires a unit test for every edge case" unit_wf "$G49_WF" \
     ', and **write a unit test for every `edge_cases` entry**, whether or not `unit_tests` already names one' ''
   g49_neg "49f2: Step 4 redacts each entry's line" unit_wf "$G49_WF" 'on one redacted line of its own' 'on a line of its own'
+  g49_neg "49f6: a test never holds a credential an entry names" unit_wf "$G49_WF" \
+    '. Give the test a made-up value where the entry names a credential, never the real one' ''
   g49_neg "49f3: the pre-submission check asks for each entry's line" unit_ct "$G49_CT" \
     '- [ ] **Every `edge_cases` entry names its unit test.**' '- [ ] **Edge cases were considered.**'
   g49_neg "49f4: an entry's line breaks are flattened, so it cannot start a line" unit_ct "$G49_CT" \
@@ -12618,7 +12623,9 @@ else
 
   # --- 49h: the reviewer ---
   g49_neg "49h: the reviewer raises a finding for an edge case with no unit test" review "$G49_RV" \
-    '**An `edge_cases` item needs a unit test**: an integration test, a manual test or an exploratory session never covers one. ' ''
+    '**An `edge_cases` item needs a unit test**: an integration test, a manual test or an exploratory session never covers one, and neither does a skipped test. ' ''
+  g49_neg "49h3: a skipped test covers no edge case" review "$G49_RV" ', and neither does a skipped test' ''
+  g49_neg "49h4: the pre-submission check refuses a skipped test too" unit_ct "$G49_CT" 'that exists, is not skipped, and asserts' 'that exists and asserts'
   g49_neg "49h2: a manual or integration matrix row never settles an edge case" review_row "$G49_RV" \
     ' only when the test it names is a unit test; when the row names another kind of test, look for the item'"'"'s unit test yourself and raise the item if there is none.' '.'
 
@@ -12631,7 +12638,9 @@ else
     'every edge case is paired with a `unit_tests` entry and never run as a session' 'every edge case is listed'
   for _g49_f in skills/stride-creating-tasks/SKILL.md skills/stride-creating-goals/SKILL.md agents/task-decomposer.md; do
     g49_neg "49i3: a manual-only task's boundary rows still name unit tests ($_g49_f)" "rows_$_g49_f" "$_g49_f" \
-      ' A `Boundary` or `Null / empty` row is the exception, because it describes an edge case: name a unit test there and add it to `unit_tests`, or waive the row.' ''
+      ' A `Boundary` or `Null / empty` row is the exception, because it describes an edge case: name a unit test there and add it to `unit_tests`. Waive the row only when the change cannot meet that condition.' ''
+    g49_neg "49i5: and are waived only when the change has no such condition ($_g49_f)" "rows_$_g49_f" "$_g49_f" \
+      'Waive the row only when the change cannot meet that condition.' 'Or waive the row.'
   done
   for _g49_f in docs/orchestrator-rationale.md README.md AGENTS.md; do
     g49_neg "49i4: $_g49_f says how an edge case differs from exploring" "words_$_g49_f" "$_g49_f" "$G49_RULE" ''

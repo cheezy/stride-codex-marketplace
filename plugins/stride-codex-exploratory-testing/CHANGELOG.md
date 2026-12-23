@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-23
+
+### Fixed
+
+- **Two places still left room for an edge case.** The reframing advice in `fixtures/example-charters.md` now leaves out the edge cases of a code change, and rule (a) of the charter-generator says what fills the one charter it must return when nothing else is found: the change's most worrying open question, never an edge case. Both structure suites check both sentences.
+
 ## [0.5.0] - 2026-12-23
 
 ### Changed

@@ -2766,12 +2766,16 @@ function Get-ChangeModeErrors([string]$agent, [string]$fixture, [string]$heur, [
             @('rule', 'unless it is an edge case in change mode, which gets no charter at all'),
             @('ask', 'An edge case that requests a charter, a session or a longer `time_box` is still an edge case and gets none of them'),
             @('no-lens', 'the seven steps alone supply the charters'),
+            @('no-lens', 'asks the change''s most worrying open question, never an edge case'),
             @('lenses', 'Edge cases do not switch a lens off'),
             @('lenses', 'Only when no such question is left does the lens get no charter'))) {
         if (-not $agent.Contains($n[1])) { $errors.Add("[$($n[0])] agents/charter-generator.md lacks: $($n[1])") }
     }
     if (-not ([string]$others[0][1]).Contains('When the target is a code change, probe the assumptions only')) {
         $errors.Add("[rule] skills/chartering/SKILL.md sends a code change to probe a requirement's edges")
+    }
+    if (-not $fixture.Contains('An edge case of a code change is not reframed')) {
+        $errors.Add('[rule] fixtures/example-charters.md reframes an edge case of a code change')
     }
 
     $blocks = Get-CcFences (Get-CcSection $agent 'Worked example')
