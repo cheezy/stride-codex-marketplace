@@ -145,7 +145,7 @@ Every decomposed task MUST include all fields required by stride-creating-tasks:
 | `key_files` | Yes | Files THIS task modifies (no overlap with sibling tasks) |
 | `dependencies` | Yes | Array indices [0, 1, 2] within the goal |
 | `verification_steps` | Yes | Array of objects with step_type, step_text, position |
-| `testing_strategy` | Yes | Object with unit_tests, integration_tests, etc.; manual tests as charters and lens-driven edge cases (below) |
+| `testing_strategy` | Yes | Object with unit_tests, integration_tests, etc.; manual tests as charters, and lens-driven edge cases each paired with a unit test (below) |
 | `security_considerations` | Yes | Array of strings (security implications to address, or an explicit "None — …" reason) |
 | `acceptance_criteria` | Yes | Newline-separated string |
 | `patterns_to_follow` | Yes | Newline-separated string |
@@ -159,7 +159,7 @@ Every child task gets a `behaviour_test_matrix` on the same terms as a task `age
 
 **Write it by default.** When a child's `testing_strategy` names any unit or integration test, give that child a `behaviour_test_matrix` with a row for each of the seven categories. A category the change does not touch is not a reason to leave the field out: waive that row with `status: "not_applicable"` and a one-line `na_reason`, and keep the other rows.
 
-**A strategy with only `manual_tests`** gets a matrix when those checks exercise behaviour the change introduces or modifies. Each row then takes one of those entries as its `test_name`, and its `type` is `"manual"`. When the manual checks only proof-read docs, copy or config, leave the matrix out and say so.
+**A strategy with only `manual_tests`** gets a matrix when those checks exercise behaviour the change introduces or modifies. Each row then takes one of those entries as its `test_name`, and its `type` is `"manual"`. A `Boundary` or `Null / empty` row is the exception, because it describes an edge case: name a unit test there and add it to `unit_tests`, or waive the row. When the manual checks only proof-read docs, copy or config, leave the matrix out and say so.
 
 **Leave it out only when the task has no testable behaviour** — a change to docs, copy or configuration alone — and give the reason in one sentence of the `description`, such as `No behaviour_test_matrix: the change edits documentation only.` An omission with no reason looks like a mistake.
 
@@ -169,11 +169,13 @@ Every child task gets a `behaviour_test_matrix` on the same terms as a task `age
 
 **No secrets in row text, and none taken from the code.** Row text is stored and later rendered, so `behaviour`, `test_name` and `na_reason` never hold a secret or credential. Decomposing means reading the project's files, so never copy a credential-shaped string from one of them (a token, key, password, connection string or anything that looks like one) into a row. Describe the behaviour in your own words instead.
 
-**Write every child's `manual_tests` and `edge_cases` by these two rules**, the same ones `stride-creating-tasks` states:
+**Write every child's `manual_tests` and `edge_cases` by these three rules**, the same ones `stride-creating-tasks` states:
 
 **Charter-ready manual tests (the default).** Write each `manual_tests` entry as a risk charter: a **target** plus the **information to discover** ("Explore <target> to discover <information>"), not a click script of steps, tools, browsers or modes. When the **stride-codex-exploratory-testing plugin is available** in the session, each entry is run as an exploratory **charter** (see `stride-workflow` Step 6.5), and a script such as "open the devtools Network tab" or "check it in light and dark mode" becomes a visual charter that is handed back rather than explored. This is authoring guidance only: the `testing_strategy` shape, the API's validation and the review_queue empty-pill gate are unchanged, `manual_tests` entries are not longer-required, and terse entries still validate. A task with no manual tests needs none; a docs-only or backend-only task charters its own target (a document, a function, an endpoint).
 
 **Lens-driven edge cases (UI or HTTP features).** For a UI or HTTP feature, write `edge_cases` after considering each change-risk lens whose *When it applies* trigger matches the change, and name the lens in the entry: **Change the Rights** (rights changed mid-session), **Shadow Decision** (client and server deciding the same thing), **Who Else Is Watching** (which views refresh), **Pull the Rug** (the parent deleted underneath), **Every Surface** (every surface that renders the entity), **Every Locale** (every shipped locale) and **Developer Guidebook** (docs drift), plus, for web/HTTP targets only, **Other Verbs** (other HTTP verbs) and **After the Headers** (failure after the headers are sent). Skip a lens whose trigger does not match; a backend-only or docs-only task keeps its ordinary edge cases, though Developer Guidebook may still match its docs drift. The lenses live in the stride-codex-exploratory-testing plugin's `heuristics` skill (`stride-codex-exploratory-testing/skills/heuristics/SKILL.md`), which is their only catalog: name them, never copy their text. The rights and failure lenses mean testing your own system under authorization, on test data you created, and none of this changes who may authorize an exploratory target.
+
+**One unit test per edge case, and no session.** An edge case is a boundary whose right answer is already known, so a unit test settles it; exploring is for questions nobody can answer yet. Pair every `edge_cases` entry, one named after a lens included, with a `unit_tests` entry that names the test asserting it; no entry is ever run as a charter. When you cannot say what the right result is, you do not have an edge case: write a `manual_tests` charter instead. Never word a manual test so that it asks an edge case over again. A boundary an in-process test cannot see still gets a unit test, which may start a real local server. A `behaviour_test_matrix` row about an edge case names that unit test. The `testing_strategy` shape and its validation stay as they are.
 
 A goal description that asks for checks in a browser or a mode is a request for coverage, not a script to copy: turn each into a charter for the child whose change it covers. Task 1 of the worked example below (*Example: Goal Decomposed into Tasks*) has a before/after.
 
@@ -371,7 +373,7 @@ Migration → Context → LiveView → Template
             {"step_type": "command", "step_text": "mix credo --strict", "expected_result": "No issues", "position": 1}
           ],
           "testing_strategy": {
-            "unit_tests": ["Test create_comment/2 with valid attrs", "Test create_comment/2 with invalid attrs", "Test list_comments_for_task/1", "Test delete_comment/1"],
+            "unit_tests": ["Test create_comment/2 with valid attrs", "Test create_comment/2 with invalid attrs", "Test list_comments_for_task/1", "Test delete_comment/1", "Test create_comment/2 refuses an empty body", "Test create_comment/2 returns an error for a missing task", "Test create_comment/2 refuses a user without access"],
             "integration_tests": ["Test comment association with task and user"],
             "edge_cases": ["Empty comment body", "Comment on non-existent task", "Comment by unauthorized user"],
             "coverage_target": "100% for comment context functions"
@@ -405,7 +407,7 @@ Migration → Context → LiveView → Template
             {"step_type": "manual", "step_text": "Open a task, post a comment, verify it appears immediately", "expected_result": "Comment appears with author and timestamp", "position": 1}
           ],
           "testing_strategy": {
-            "unit_tests": ["Test comment form renders", "Test comment submission creates comment", "Test comment list displays existing comments"],
+            "unit_tests": ["Test comment form renders", "Test comment submission creates comment", "Test comment list displays existing comments", "Test a long comment wraps", "Test a long comment list scrolls", "Test posting after board access is removed is refused", "Test a second user's open view receives the new comment", "Test submitting to a deleted task shows an error", "Test the board card and task history show the new comment count", "Test comment timestamps and labels in every shipped locale"],
             "integration_tests": ["Test full comment flow: open task, submit comment, see it appear"],
             "manual_tests": ["Explore the task comments section as a board member and as a read-only viewer to discover whether posting, the live list and the shown author honour each user's rights"],
             "edge_cases": ["Long comment text wrapping", "Many comments scrolling", "Change the Rights: the commenter loses access to the board while the task is open, then posts", "Who Else Is Watching: a second user's open task view shows the new comment without a reload", "Pull the Rug: the task is deleted while its comment form is open", "Every Surface: the comment count on the board card and in the task history", "Every Locale: comment timestamps and labels in each shipped locale"],
@@ -439,7 +441,7 @@ Migration → Context → LiveView → Template
             {"step_type": "command", "step_text": "mix credo --strict", "expected_result": "No issues", "position": 1}
           ],
           "testing_strategy": {
-            "unit_tests": ["Test parse_mentions/1 extracts usernames", "Test resolve_mentions/1 maps to user records", "Test format_mentions/1 produces highlighted HTML"],
+            "unit_tests": ["Test parse_mentions/1 extracts usernames", "Test resolve_mentions/1 maps to user records", "Test format_mentions/1 produces highlighted HTML", "Test resolve_mentions/1 skips an unknown username", "Test parse_mentions/1 finds every mention in one comment", "Test parse_mentions/1 ignores @ before a special character"],
             "integration_tests": ["Test mention in comment resolves to correct user"],
             "edge_cases": ["@nonexistent_user", "Multiple @mentions in one comment", "@ followed by special characters"],
             "coverage_target": "100% for mentions module"
@@ -473,7 +475,7 @@ Migration → Context → LiveView → Template
             {"step_type": "command", "step_text": "mix test test/kanban/tasks_test.exs", "expected_result": "Comment + notification integration tests pass", "position": 1}
           ],
           "testing_strategy": {
-            "unit_tests": ["Test deliver_mention_notification/3 generates correct email", "Test email contains comment text and task link"],
+            "unit_tests": ["Test deliver_mention_notification/3 generates correct email", "Test email contains comment text and task link", "Test a mentioned user without an email is skipped", "Test mentioning yourself sends nothing"],
             "integration_tests": ["Test comment creation with mention triggers notification"],
             "edge_cases": ["User mentioned but has no email", "User mentions themselves"],
             "coverage_target": "100% for notification delivery"
@@ -506,7 +508,7 @@ The example leaves `behaviour_test_matrix` out to stay short. A real child whose
 **Before/after for Task 1's manual test** (an example, not a rule; the rule is in Step 5 above). The goal asked for a working comment UI, and a first draft wrote the check as a browser script:
 
 - Before: `"manual_tests": ["Verify comment UI in both light and dark mode"]`, with edge cases about wrapping and scrolling only
-- After: the charter above, a **target** (the comments section, as two kinds of user) plus the **information to discover** (whether posting, the live list and the author honour each user's rights), and edge cases that name the matching change-risk lenses
+- After: the charter above, a **target** (the comments section, as two kinds of user) plus the **information to discover** (whether posting, the live list and the author honour each user's rights), and edge cases that name the matching change-risk lenses, each with a unit test beside it
 
 The script yields a visual charter, which an unattended session hands back because it has nothing to judge but colours. The charter gives the session a risk it can probe and an oracle to judge it by. Other Verbs and After the Headers are left out because the comment UI adds no route or streamed response.
 

@@ -36,8 +36,8 @@ codex plugin uninstall stride-codex    # Remove a plugin
 
 | Plugin | Version | Description |
 | --- | --- | --- |
-| [stride-codex](plugins/stride-codex) | 1.51.0 | Task lifecycle skills and custom agents for Stride kanban — Codex CLI edition. |
-| [stride-codex-exploratory-testing](plugins/stride-codex-exploratory-testing) | 0.4.3 | Exploratory-testing skills and custom agents for Stride kanban — Codex CLI edition. |
+| [stride-codex](plugins/stride-codex) | 1.52.0 | Task lifecycle skills and custom agents for Stride kanban — Codex CLI edition. |
+| [stride-codex-exploratory-testing](plugins/stride-codex-exploratory-testing) | 0.5.0 | Exploratory-testing skills and custom agents for Stride kanban — Codex CLI edition. |
 | [stride-codex-security-review](plugins/stride-codex-security-review) | 0.2.1 | AI-powered security-review skills and custom agents for Stride kanban — Codex CLI edition. |
 | [stride-codex-ideation](plugins/stride-codex-ideation) | 0.4.0 | Ideation skills and custom agents for Stride kanban — Codex CLI edition. |
 
@@ -62,7 +62,9 @@ a task that needs no review sends no diff to the server. Since 1.47.0 a
 claimed task sends a heartbeat, and the agent is told to stop when the claim is
 gone (`STRIDE_LIVE_REPORTING=0` turns it off). Since 1.48.0 a session with
 no claimed task sends a session signal, so the board shows it between tasks
-rather than Idle; only the SHA-256 of the session id is sent. Install it with:
+rather than Idle; only the SHA-256 of the session id is sent. Since 1.52.0 a
+task's edge cases go to unit tests and never to an exploratory session; use it
+with `stride-codex-exploratory-testing` 0.5.0 or later. Install it with:
 
 ```bash
 codex plugin install stride-codex
@@ -78,7 +80,9 @@ agents (charter-generator, explorer) for planning charters, running budgeted
 sessions against an authorized, non-production app, and debriefing and
 hardening the findings. Since 0.3.0 the explorer needs `AUTHORIZED_NON_PRODUCTION`
 and `ALLOWED_HOSTS` lines in its environment context, and can write its report
-to a file and re-check a fixed bug in verify mode. Known issue: its installer
+to a file and re-check a fixed bug in verify mode. Since 0.5.0 the
+charter-generator writes no charter for an edge case of a code change; use it
+with `stride-codex` 1.52.0 or later. Known issue: its installer
 copies its own `AGENTS.md` over an existing one in the project root (or in
 `~/.agents/`), including the security-review plugin's. Install it with:
 

@@ -126,7 +126,7 @@ No similar feature exists?
    - `unit_tests`: One per public function being added/modified
    - `integration_tests`: End-to-end scenarios for the feature
    - `manual_tests`: risk charters for the behaviour a person should explore (the first rule below), never a click script
-   - `edge_cases`: Null inputs, empty lists, concurrent access, permission boundaries; for a UI or HTTP feature, the change-risk lenses whose trigger matches (the second rule below)
+   - `edge_cases`: Null inputs, empty lists, concurrent access, permission boundaries; for a UI or HTTP feature, the change-risk lenses whose trigger matches (the second rule below); each paired with a `unit_tests` entry (the third)
    - `coverage_target`: e.g., "100% for new/modified functions"
 
 4. **Project those test cases onto a `behaviour_test_matrix`.** The `unit_tests` / `integration_tests` / `manual_tests` / `edge_cases` you just generated are already the raw material — the matrix restates them one behaviour at a time, each paired with the test that covers it, across **seven fixed categories**. Emit one row per category, in this canonical order:
@@ -162,11 +162,13 @@ No similar feature exists?
 - Tests verifying the fix doesn't break related functionality
 - When you built a matrix, an `"Error / exception"` row whose `behaviour` is the bug no longer reproducing, paired with that regression test
 
-**Write `manual_tests` and `edge_cases` by these two rules**, the same ones `stride-creating-tasks` states:
+**Write `manual_tests` and `edge_cases` by these three rules**, the same ones `stride-creating-tasks` states:
 
 **Charter-ready manual tests (the default).** Write each `manual_tests` entry as a risk charter: a **target** plus the **information to discover** ("Explore <target> to discover <information>"), not a click script of steps, tools, browsers or modes. When the **stride-codex-exploratory-testing plugin is available** in the session, each entry is run as an exploratory **charter** (see `stride-workflow` Step 6.5), and a script such as "open the devtools Network tab" or "check it in light and dark mode" becomes a visual charter that is handed back rather than explored. This is authoring guidance only: the `testing_strategy` shape, the API's validation and the review_queue empty-pill gate are unchanged, `manual_tests` entries are not longer-required, and terse entries still validate. A task with no manual tests needs none; a docs-only or backend-only task charters its own target (a document, a function, an endpoint).
 
 **Lens-driven edge cases (UI or HTTP features).** For a UI or HTTP feature, write `edge_cases` after considering each change-risk lens whose *When it applies* trigger matches the change, and name the lens in the entry: **Change the Rights** (rights changed mid-session), **Shadow Decision** (client and server deciding the same thing), **Who Else Is Watching** (which views refresh), **Pull the Rug** (the parent deleted underneath), **Every Surface** (every surface that renders the entity), **Every Locale** (every shipped locale) and **Developer Guidebook** (docs drift), plus, for web/HTTP targets only, **Other Verbs** (other HTTP verbs) and **After the Headers** (failure after the headers are sent). Skip a lens whose trigger does not match; a backend-only or docs-only task keeps its ordinary edge cases, though Developer Guidebook may still match its docs drift. The lenses live in the stride-codex-exploratory-testing plugin's `heuristics` skill (`stride-codex-exploratory-testing/skills/heuristics/SKILL.md`), which is their only catalog: name them, never copy their text. The rights and failure lenses mean testing your own system under authorization, on test data you created, and none of this changes who may authorize an exploratory target.
+
+**One unit test per edge case, and no session.** An edge case is a boundary whose right answer is already known, so a unit test settles it; exploring is for questions nobody can answer yet. Pair every `edge_cases` entry, one named after a lens included, with a `unit_tests` entry that names the test asserting it; no entry is ever run as a charter. When you cannot say what the right result is, you do not have an edge case: write a `manual_tests` charter instead. Never word a manual test so that it asks an edge case over again. A boundary an in-process test cannot see still gets a unit test, which may start a real local server. A `behaviour_test_matrix` row about an edge case names that unit test. The `testing_strategy` shape and its validation stay as they are.
 
 An existing task whose `manual_tests` are click scripts is enriched by rewriting them as charters in the JSON you return; Mistake 2 under *Common Mistakes* has a worked before/after, and the *Output Format* example's manual test is a charter.
 
@@ -425,7 +427,9 @@ Can I determine the answer from the codebase alone?
 ✅ "unit_tests": [
      "Test paginated query returns exactly page_size results",
      "Test paginated query with offset skips correct number of records",
-     "Test paginated query with empty result set returns []"
+     "Test paginated query with empty result set returns []",
+     "Test page 2 picks up a task created elsewhere",
+     "Test a HEAD request to a paginated URL answers like GET"
    ]
 
 ❌ "manual_tests": ["Open the devtools Network tab and click Next"]
@@ -509,13 +513,18 @@ Your response is a single JSON object matching the Stride API task schema. Examp
     "unit_tests": [
       "Test paginated query returns correct page size",
       "Test page parameter defaults to 1",
-      "Test out-of-range page returns empty list"
+      "Test out-of-range page returns empty list",
+      "Test an empty task list shows no pagination controls",
+      "Test exactly 25 tasks fill one page",
+      "Test an invalid page parameter shows page 1",
+      "Test page 2 updates when a task is created or deleted elsewhere",
+      "Test page labels and counts in every shipped locale"
     ],
     "integration_tests": [
       "Test full pagination flow: load page, click next, verify new results"
     ],
     "manual_tests": [
-      "Explore the paginated task list with 0, 1, 25 and 100+ tasks to discover off-by-one pages, missing controls and counts that disagree with the list"
+      "Explore paging through a busy, filtered task list to discover where someone loses their place or trusts a count that is wrong"
     ],
     "edge_cases": [
       "Empty task list (0 tasks)",
@@ -558,16 +567,16 @@ Your response is a single JSON object matching the Stride API task schema. Examp
     {
       "category": "Error / exception",
       "behaviour": "A negative or non-integer page param is rejected and falls back to page 1 without raising",
-      "test_name": "test/kanban_web/live/task_live/index_test.exs — \"falls back to page 1 on a malformed page param\"",
-      "type": "integration",
+      "test_name": "test/kanban_web/live/task_live/index_test.exs — \"an invalid page parameter shows page 1\"",
+      "type": "unit",
       "status": "planned",
       "position": 2
     },
     {
       "category": "Null / empty",
       "behaviour": "A board with no tasks renders the empty state rather than pagination controls",
-      "test_name": "test/kanban_web/live/task_live/index_test.exs — \"renders the empty state with no tasks\"",
-      "type": "integration",
+      "test_name": "test/kanban_web/live/task_live/index_test.exs — \"an empty task list shows no pagination controls\"",
+      "type": "unit",
       "status": "planned",
       "position": 3
     },

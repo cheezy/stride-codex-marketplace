@@ -5,6 +5,21 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-23
+
+### Changed
+
+- **The charter-generator no longer charters edge cases** (W3349, a port of the exploratory-testing half of W3346). An edge case is a known boundary condition and belongs to a unit test; exploratory testing is for discovering the unknown. Until now each edge case in a change went to a session unless the change named a test for it. Charters for a change now come from the matching change-risk lenses and the ordinary steps, and a `change-risk` charter always names its lens. A boundary nobody listed counts as an edge case too, and a lens with nothing left to ask beyond the edge cases is named in `coverage_notes` instead of chartered. An edge case that asks for a charter, a session or a longer time box gets none of them. The chartering skill (its section is now *Chartering the unknowns in a change*), the README and the charter and nightmare-headline command-skills agree, and `fixtures/example-charters.md` has a second worked example, a change with edge cases and no matching lens. The authorization and allowed-hosts rules are unchanged.
+- **Both structure suites pin the new rule** (W3349) instead of the old one. The generator, chartering skill, README, fixture and both command-skills are scanned for the old wording, and three copies that break the rule (rule (a) restored, an edge case pasted into a charter, a `change-risk` charter with no lens) must each be reported. The bash suite runs 414 checks and the PowerShell suite 415: the same labels, plus one PowerShell-only check that both suites carry the edge-case labels.
+
+### Removed
+
+- **The `edge_cases_covered` output field** (W3349), and the *Edge cases covered* list the two command-skills rendered from it. Up to 1.51.0, `stride-codex` read the field and wrote its own charter for any edge case missing from it; 1.52.0 does neither, so install the two together.
+
+### Not verified in a live Codex CLI
+
+- **Nothing here has been run in a live Codex CLI session** (W3349). The text was checked by the two structure suites and by reading; no charter-generator was dispatched.
+
 ## [0.4.3] - 2026-11-10
 
 A fix to the PowerShell structure suite and two new interrupt tests, from D413 (`6af4319`), the one commit since 0.4.2. It resolves the second of 0.4.2's *Known issues*. No agent, skill, installer or manifest key changed. Both structure suites still run 415 checks each, with identical labels in bash and PowerShell, and each `test-all` runner now also runs its own interrupt script, `lib/test-interrupt.sh` from `test-all.sh` and `lib/test-interrupt.ps1` from `test-all.ps1`. The release commit bumps `.codex-plugin/plugin.json` to 0.4.3 and renames the `[Unreleased]` heading D413 added to this one, so the newest version is the first heading, as at 0.4.2.

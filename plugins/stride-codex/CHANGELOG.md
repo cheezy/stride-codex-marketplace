@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.52.0] - 2026-12-23
+
+### Changed
+
+- **Edge cases get unit tests, never exploratory sessions** (W3348, a port of stride W3346). An edge case is a boundary whose right answer is already known, so a unit test settles it; exploring is for questions nobody can answer yet. Step 6.5 and its Phase 3.5 mirror now run only when a task has `manual_tests`; a task with only `edge_cases` starts no session. Charters come from the manual tests and from the `charter-generator`'s change-risk charters, a manual test or charter that asks what an edge case already answers is left to that entry's unit test, and an edge case is never a charter, a part of one or a hand-back. The generator is no longer sent the task's edge cases, and what an older one returns about them is ignored; the goal-scope pass keeps its cross-task charters, less any that a child's edge case already answers.
+- **Every `edge_cases` entry owes a unit test** (W3348). Step 4 writes it, `completion_notes` names it on an `Edge case: <entry> — <unit test>` line, the pre-submission check in `stride-completing-tasks` asks for that line, and the `task-reviewer` raises a testing finding for an entry whose only cover is an integration test, a manual test or a session. The creation and enriching skills, the `task-decomposer` and the `task-enricher` pair every entry with a `unit_tests` entry, and their examples do the same. The authorization and allowed-hosts gate for sessions is unchanged. Test Group 49 pins the rule and fails if the old one returns.
+- **The skip line's placeholder** reads `<why Step 6.5 made no charter>`, following stride's wording (W3348). The line's prefix and what it means are the same.
+
+### Fixed
+
+- **Test 46a no longer fails on a slow machine** (W3348). Its case at exactly 60 seconds is retried when the clock ticks between writing the stamp and reading it, as 45b already was.
+
 ## [1.51.0] - 2026-12-21
 
 ### Added
