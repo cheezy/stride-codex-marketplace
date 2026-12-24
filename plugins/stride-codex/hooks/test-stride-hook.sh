@@ -12661,6 +12661,94 @@ else
   done
   assert_eq "49z: the break-it cases left the real files untouched" "$G49_SUM_BEFORE" "$(cd "$PORT_ROOT" && cat $G49_FILES | cksum)"
 fi
+# ============================================================
+# Test Group 50: W3314 -- the skills agree on adding a task to an existing goal
+# (a port of stride W3313)
+# ============================================================
+echo ""
+echo "=== Test Group 50: W3314 parent_goal on task creation ==="
+
+G50_CT=$(cat "$PORT_ROOT/skills/stride-creating-tasks/SKILL.md")
+G50_GO=$(cat "$PORT_ROOT/skills/stride-creating-goals/SKILL.md")
+G50_WF=$(cat "$PORT_ROOT/skills/stride-workflow/SKILL.md")
+G50_SW=$(cat "$PORT_ROOT/skills/stride-subagent-workflow/SKILL.md")
+G50_EN=$(cat "$PORT_ROOT/skills/stride-enriching-tasks/SKILL.md")
+
+# --- 50a: stride-creating-tasks holds the contract ---
+assert_contains "50a: creating-tasks sends the identifier and never parent_id" \
+  '**Send the identifier, never a database id, and never send `parent_id`.** The server resolves the identifier to a goal on the board your token belongs to.' "$G50_CT"
+assert_contains "50a2: only an open goal on the same board" '**The goal must be open and on the same board:**' "$G50_CT"
+assert_contains "50a3: not on a goal create" 'Never send it when creating a goal' "$G50_CT"
+assert_contains "50a4: the assignee is not inherited" "**The goal's assignee is not inherited.**" "$G50_CT"
+assert_contains "50a5: a refused value creates nothing" 'returns `422` under `errors.parent_goal`, and nothing is created.' "$G50_CT"
+assert_contains "50a6: an older server's silent null is checked for" '**Check `parent_id` in the `201` response.**' "$G50_CT"
+assert_contains "50a7: the field table lists it" '| `parent_goal` | string | Identifier of an open goal on this board' "$G50_CT"
+assert_contains "50a8: several new tasks depend on each other by identifier, never by index" \
+  'send them in dependency order and use the identifier each response returns.' "$G50_CT"
+assert_contains "50a9: it moves no existing task" '**Creation only.** It cannot move an existing task' "$G50_CT"
+
+# --- 50b: the other skills point to it and keep the limits it does not lift ---
+assert_contains "50b: the workflow note lets a new task join an open goal" \
+  'A new task can join an open goal at creation: send `parent_goal` (`stride-creating-tasks`), never `parent_id`.' "$G50_WF"
+assert_contains "50b2: and still says no reparenting and no DELETE" \
+  '**Tasks cannot be reparented, and there is no DELETE endpoint.**' "$G50_WF"
+assert_contains "50b3: creating-goals points to parent_goal for later work" \
+  '`POST /api/tasks` per task with `parent_goal` set to the goal'"'"'s identifier, not a new goal' "$G50_GO"
+assert_contains "50b4: and says the batch endpoint ignores it" 'it ignores `parent_goal`' "$G50_GO"
+assert_contains "50b5: decomposing an existing goal uses it" \
+  'one `POST /api/tasks` per child with `parent_goal` set to the goal'"'"'s identifier' "$G50_SW"
+assert_contains "50b6: and replaces the decomposer's index dependencies" \
+  'in dependency order, replacing each array index in `dependencies` with the identifier the earlier response returned' "$G50_SW"
+assert_contains "50b7: so does the workflow, whoever decomposed the goal" \
+  'When the goal already exists, or the task you are splitting already belongs to one, never send a goal object, which creates a second goal: send one `POST /api/tasks` per child with `parent_goal` set to the goal'"'"'s identifier, in dependency order, replacing each array index' "$G50_WF"
+assert_contains "50b8: the decomposer returns the tasks and creates none" 'it returns the child tasks and creates nothing' "$G50_WF"
+assert_contains "50b9: creating-goals' workflow asks first whether the goal exists" 'Does the goal already exist? Then stop here' "$G50_GO"
+assert_contains "50b10: and so does its decision card" '|- Goal already exists? -> POST /api/tasks per task with parent_goal, NOT a new goal' "$G50_GO"
+assert_contains "50b11: an enriched task can join an existing goal" \
+  'add `parent_goal` with the goal'"'"'s identifier to the enriched fields before you send them' "$G50_EN"
+assert_contains "50b12: and the fields file may hold it" 'plus `parent_goal` when the task joins an existing goal' "$G50_EN"
+assert_contains "50b13: the dependency rule limits indices to one goal create" \
+  '**Rule: Use indices only between tasks nested in the same goal create, identifiers everywhere else**' "$G50_CT"
+assert_contains "50b14: and so does the field checklist" 'or indices for tasks nested in the same goal create' "$G50_CT"
+assert_contains "50b15: the children of a task that already has a goal join that goal" \
+  'A claimed task with a `parent_id` already has a goal, and its children join that goal' "$G50_SW"
+assert_contains "50b16: the 8-task cap never sends an existing goal's tasks elsewhere" \
+  'tasks that belong to a goal that already exists all stay in it' "$(cat "$PORT_ROOT/agents/task-decomposer.md")"
+assert_contains "50b17: Phase 0 tells the decomposer whether the goal exists" \
+  '- Whether the goal already exists (a claimed goal, or a claimed task with a `parent_id`)' "$G50_SW"
+assert_contains "50b18: the decomposer knows an existing goal's object is never sent" \
+  'The caller creates only the tasks, one at a time with `parent_goal`, and never sends the goal object' "$(cat "$PORT_ROOT/agents/task-decomposer.md")"
+assert_contains "50b19: Phase 0 does not skip a large work or defect task" \
+  '(already at implementation level), unless it is `large` with no child tasks or has a 25+ hour estimate' "$G50_SW"
+assert_contains "50b20: and the workflow tells it so too" 'patterns_to_follow, and whether the goal already exists; it returns the child tasks and creates nothing' "$G50_WF"
+assert_contains "50b21: creating-goals uses indices only inside one goal create" '### Within one goal create (use array indices):' "$G50_GO"
+assert_contains "50b22: and identifiers for a task added later" 'A task added later with `parent_goal` uses identifiers instead:' "$G50_GO"
+assert_contains "50b23: its decision card agrees" 'Within one goal create -> Use indices [0, 1, 2]' "$G50_GO"
+assert_contains "50b24: Phase 0 does not skip a small or medium goal" \
+  'Task complexity is `small` or `medium` without a 25+ hour estimate, unless the type is `goal`' "$G50_SW"
+assert_contains "50b25: the flowchart creates the children before claiming one" \
+  'Decompose (agent or manual) --> Create children --> Claim first child' "$G50_WF"
+assert_contains "50b26: so does the quick reference" \
+  'Decompose (agent or manual) → Create children → Claim first child' "$G50_WF"
+assert_contains "50b27: the decomposer names a task outside its output by identifier" \
+  'Array indices [0, 1, 2] for tasks in this output, existing identifiers for any other task' "$(cat "$PORT_ROOT/agents/task-decomposer.md")"
+assert_contains "50b28: including one already in the existing goal" \
+  'outside this output**, including one already in the existing goal, using its identifier' "$(cat "$PORT_ROOT/agents/task-decomposer.md")"
+assert_contains "50b29: creating-goals opens with the same index rule" \
+  'Dependencies between tasks nested in one goal create use array indices' "$G50_GO"
+assert_contains "50b30: so does its reason for indices" 'Within one goal create, use position indices' "$G50_GO"
+assert_contains "50b31: so does its workflow" 'Use indices [0, 1, 2] within one goal create' "$G50_GO"
+
+# --- 50c: no skill, agent, README, AGENTS.md or doc states the old limit ---
+for _g50_p in '`parent_id` is creation-only' 'cannot be added to an existing goal' 'cannot add a task to an existing goal' \
+    'silently ignores `parent_id`' 'cannot attach a task to an existing goal' 'create sub-goals'; do
+  assert_eq "50c: the old limit is gone: $_g50_p" "" \
+    "$(grep -rliF --include='*.md' -- "$_g50_p" "$PORT_ROOT/skills" "$PORT_ROOT/agents" "$PORT_ROOT/docs" "$PORT_ROOT/README.md" "$PORT_ROOT/AGENTS.md")"
+done
+
+# --- 50d: no example sends a parent_id field ---
+assert_eq "50d: no creating skill shows a parent_id key in a request" "0" \
+  "$(printf '%s\n%s\n' "$G50_CT" "$G50_GO" | grep -cE '"parent_id"[[:space:]]*:')"
 echo ""
 echo "============================================================"
 echo "  Passed: $PASS"

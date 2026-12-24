@@ -25,7 +25,7 @@ so it must be updated to match the vendored `plugin.json` on every sync.
 1. Re-vendor the plugin tree with `rsync`, excluding git/runtime/secret files:
 
    ```bash
-   rsync -a --delete \
+   rsync -a --checksum --delete \
      --exclude='.git' \
      --exclude='.stride' \
      --exclude='.stride_auth.md' \
@@ -36,6 +36,9 @@ so it must be updated to match the vendored `plugin.json` on every sync.
      --exclude='.stride-changed-files.json' \
      /path/to/<name>/ plugins/<name>/
    ```
+
+   Keep `--checksum`: without it `rsync` skips a file whose size and time match, so an edit that
+   keeps a file's length, such as a version bump, can be left out of the copy.
 
 2. Update the README Plugins table version cell to match the new
    `plugins/<name>/.codex-plugin/plugin.json` version.
