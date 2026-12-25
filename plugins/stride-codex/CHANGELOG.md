@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.53.1] - 2026-12-24
+
+### Fixed
+
+- **A claim keeps its claim id when the command prints other text** (D514, a port of stride D511). The hook read the claim command's whole output as one JSON document. Text before the reply lost the claim id, the claim pointer the Stop gate reads, the `.stride/.task-<IDENTIFIER>.json` file and the attachments, and text after it lost all but the claim id, with no warning. A claim without its id sends no heartbeats and no step events and can expire during the work. The hook now takes the one claim reply out of that call's own output. It never uses a response saved by an earlier call, nor an object inside a reply that lost its beginning or end, and its checks of the reply are unchanged.
+- **A claim that ends without its id says so** (D514). When there is no reply, a cut-off one, two that differ, or one that repeats the claim id already stored, the hook prints one fixed line (`additionalContext` and `systemMessage`): what the claim loses and how to repair it. It quotes no reply text, token or URL, and the hook still exits 0. An older server's reply with no `claim_id`, and a refused claim, print nothing.
+- **Reading about the claim endpoint is no longer taken for a claim** (D514). A `grep` or `sed` whose text held `/api/tasks/claim` deleted the held task's claim pointer and claim id, so its heartbeats stopped. A plain foreground command that names no `curl`, substitutes no command and only runs listed readers on that text is now ignored. Anything the hook cannot be sure of, such as a background `&`, a grouped command or a very long one, is still taken for a claim.
+
+### Changed
+
+- `stride-claiming-tasks` says that the claim command prints nothing but the reply (D514).
+
 ## [1.53.0] - 2026-12-23
 
 ### Added

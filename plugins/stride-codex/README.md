@@ -296,9 +296,10 @@ The record is written by the hook rather than by the agent on purpose: an
 agent-written marker is exactly as skippable as the instruction it replaces,
 and this file is meant to be evidence the agent cannot forget to leave.
 
-Its `post` phase never writes to stdout, always exits 0, and never fails a
-completion because the record could not be written — the record is a gate
-input, not a correctness dependency. Its only network calls are that
+Its `post` phase always exits 0 and never fails a completion because the
+record could not be written — the record is a gate input, not a correctness
+dependency. It writes to stdout in one case only, the claim warning described
+under [The heartbeat](#the-heartbeat). Its only network calls are that
 attachment download and the heartbeat below. It
 executes no `.stride.md` section, and reads the API response only from the hook event for the call
 being hooked, never from `.stride/.last-api-response.json` (that file survives
@@ -324,6 +325,16 @@ working.
   id and agent name, to `.stride/.heartbeat-claim` (the `TASK_CLAIM_ID` the
   other plugins keep in `.stride-env-cache`, which this port does not keep).
   An older server sends no `claim_id`, so no heartbeat is sent.
+- **Other text in the claim's output.** The hook takes the one claim reply out
+  of whatever else that call printed (D514, a port of stride D511), never out
+  of a response an earlier call saved. When it finds none, a cut-off one or two
+  that differ, it saves no id and prints one fixed line, that the hook
+  could not save a claim id, as `additionalContext` and `systemMessage`: what
+  the claim loses and how to repair it. A plain foreground command that names no
+  `curl`, substitutes no command and only runs listed readers (`grep`, `rg`,
+  `cat`, `sed`, `head` and a few more) on text naming the claim endpoint is
+  ignored. Anything the hook cannot be sure of, such as a background `&`, a
+  grouped command or a very long one, is still taken for a claim.
 - **Where.** The API URL and token come from `.stride_auth.md` only. The URL
   must be `https`, or plain `http` to exactly `localhost` or `127.0.0.1`; the
   token goes to curl on stdin, never on a command line.

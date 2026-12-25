@@ -52,6 +52,11 @@ call Codex hooks) and `heartbeat-post` (after it) post at most once a minute.
   line, `this task is no longer yours - stop and run the next-task step`, as
   `additionalContext` and `systemMessage`. Nothing from the server's response
   is ever added to it, and it carries no decision, so it blocks nothing.
+  A claim whose command output holds no usable reply prints another fixed line
+  the same way, saying that the hook could not save a claim id and how to
+  repair it. It quotes no output, token or URL. The output is untrusted: an
+  object inside a cut-off reply or a task's own text is never taken for the
+  reply, and only a positive whole number is written as the claim id.
 - **Opt-out:** `STRIDE_LIVE_REPORTING` set to `0`, `false`, `off` or `no`, or a
   `live_reporting: off` line in `.stride.md` outside a code fence, sends
   nothing.
