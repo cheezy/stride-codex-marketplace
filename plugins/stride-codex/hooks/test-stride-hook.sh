@@ -11631,8 +11631,8 @@ else
     "$(cat "$PORT_ROOT/SECURITY.md" 2>/dev/null)"
   assert_eq "46n: the CHANGELOG between [Unreleased] and [1.47.0] names W3262 with stride W3261" "1" \
     "$(awk '/^## \[Unreleased\]/{f=1; next} f && /^## \[1\.47\.0\]/{exit} f' "$PORT_ROOT/CHANGELOG.md" | grep -c 'W3262.*W3261')"
-  assert_contains "46n: hooks.json's _comment records where Codex's session_id comes from" "session_id" \
-    "$(jq -r '._comment' "$HOOKS_JSON")"
+  assert_contains "46n: hooks.json's description records where Codex's session_id comes from" "session_id" \
+    "$(jq -r '.description' "$HOOKS_JSON")"
 
   # --- 46o: break-it -- without the completed-marker check the 409 stop message comes back ---
   G46_BROKEN="$G46_DIR/broken-hook.sh"
@@ -12128,7 +12128,7 @@ G47FLOW
     "$(jq -r '[(.hooks.PreToolUse[1], .hooks.PostToolUse[1]) | .matcher + " " + (.hooks[0].command | sub(".*stride-hook.sh "; "")) + " " + (.hooks[0].async | tostring) + " " + (.hooks[0].timeout | tostring)] | join("|")' "$HOOKS_JSON")"
   assert_eq "47i: the Bash entries stay first and one * entry is last" "Bash Bash * *" \
     "$(jq -r '[.hooks.PreToolUse[0].matcher, .hooks.PostToolUse[0].matcher, .hooks.PreToolUse[-1].matcher, .hooks.PostToolUse[-1].matcher] | join(" ")' "$HOOKS_JSON")"
-  assert_contains "47i: _comment records the spawn_agent finding" "\`spawn_agent\` also matches \`Agent\`" "$(jq -r '._comment' "$HOOKS_JSON")"
+  assert_contains "47i: hooks.json's description records the spawn_agent finding" "\`spawn_agent\` also matches \`Agent\`" "$(jq -r '.description' "$HOOKS_JSON")"
   assert_eq "47i: both installers print the Agent registration" "1 1" \
     "$(grep -c 'stride-hook.sh agent-step-post' "$PORT_ROOT/install.sh" | tr -d ' ') $(grep -c 'stride-hook.sh agent-step-post' "$PORT_ROOT/install.ps1" | tr -d ' ')"
   assert_eq "47i: the README has the step events, the agent-type argument and no task-runner" "3" \
@@ -13053,6 +13053,381 @@ else
 
   kill "$G51_SRV_PID" 2>/dev/null || :
   wait "$G51_SRV_PID" 2>/dev/null || :
+fi
+
+# ============================================================
+# Test Group 52: W3389 -- the waiting signal
+# (a port of stride W3378)
+# ============================================================
+# `user-wait` and `user-wait-end` against Group 45's stand-in API, with input
+# written from Codex's published hook schemas. Codex was not installed, so no
+# case shows that Codex sends these events; docs/HOOK_RESEARCH.md says so.
+echo ""
+echo "=== Test Group 52: W3389 waiting for the user ==="
+
+unset CLAUDE_SESSION_ID CODEX_SESSION_ID
+G52_DIR="$TMPDIR_TEST/w3389"
+mkdir -p "$G52_DIR"
+
+if ! command -v python3 > /dev/null 2>&1 || ! command -v curl > /dev/null 2>&1 \
+   || ! command -v jq > /dev/null 2>&1 || [ ! -f "${G45_DIR:-/nonexistent}/srv.py" ]; then
+  echo "  SKIP: Group 52: python3, curl, jq or Group 45's stand-in server missing"
+else
+  G45_SRV="$G52_DIR/srv"
+  G45_LOG="$G52_DIR/requests.log"
+  mkdir -p "$G45_SRV/api/tasks/4242"
+  python3 "$G45_DIR/srv.py" "$G45_SRV" "$G52_DIR/port" "$G45_LOG" > /dev/null 2>&1 &
+  G52_SRV_PID=$!
+  for _g52_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ -s "$G52_DIR/port" ] && break
+    sleep 0.25
+  done
+  G45_API="http://127.0.0.1:$(cat "$G52_DIR/port" 2>/dev/null)"
+  G45_ACT="$G45_SRV/api/tasks/4242/activity"
+  G52_ENV=""
+
+  g52_proj() { g45_proj "52-$1"; }
+  # g52_in <event> [agent_id] [tool_name] [extra JSON] -- a hook input whose
+  # command, prompt and tool name are sentinels that must never be stored or
+  # sent. A PreModelRequest is the main thread's, unless the extras say other.
+  g52_in() {
+    local _x="${4:-}"
+    [ -n "$_x" ] || _x='{}'
+    jq -nc --arg e "$1" --arg a "${2:-}" --arg t "${3:-G52TOOLSENTINEL}" --argjson x "$_x" --arg tok "$G45_TOKEN" '
+      {session_id: "G52SESSIONSENTINEL", turn_id: "G52TURNSENTINEL", cwd: "/G52CWDSENTINEL", hook_event_name: $e,
+       tool_name: $t, prompt: "G52PROMPTSENTINEL", tool_input: {command: ("G52COMMANDSENTINEL Bearer " + $tok)}}
+      + (if $e == "PreModelRequest" then {kind: "sampling", thread_id: (if $a == "" then "G52SESSIONSENTINEL" else $a end)} else {} end)
+      + (if $a == "" then {} else {agent_id: $a, agent_type: "G52TYPESENTINEL"} end) + $x'
+  }
+  # g52_raw <project> <phase> <stdin text> [script] -> G52_RC, G52_OUT (both streams), G52_MS
+  g52_raw() {
+    local _t0
+    _t0=$(g45_now_ms)
+    # shellcheck disable=SC2086
+    G52_OUT=$(printf '%s' "$3" | env $G52_ENV CODEX_PROJECT_DIR="$1" bash "${4:-$HOOK_SCRIPT}" "$2" 2>&1)
+    G52_RC=$?
+    G52_MS=$(( $(g45_now_ms) - _t0 ))
+  }
+  g52_ask() { g52_raw "$1" user-wait "$(g52_in PermissionRequest "${2:-}")" "${3:-}"; }
+  g52_question() { g52_raw "$1" user-wait "$(g52_in PreToolUse "" request_user_input)"; }
+  g52_end() { g52_raw "$1" user-wait-end "$(g52_in "$2" "${3:-}" "" "${4:-}")" "${5:-}"; }
+  # g52_post <project> <claim|4242/complete> <method> <reply> -- the Bash post phase.
+  g52_post() {
+    jq -nc --arg c "curl -sS -X $3 $G45_API/api/tasks/$2 -d @p.json | tee r.json" --arg r "$4" \
+      '{session_id: "s52", tool_name: "Bash", tool_input: {command: $c}, tool_response: {stdout: $r}}' \
+      | CODEX_PROJECT_DIR="$1" bash "$HOOK_SCRIPT" post > /dev/null 2>&1
+  }
+  g52_claim() { g52_post "$1" claim POST '{"data":{"id":4242,"identifier":"W4242"},"hook":{"env":{"AGENT_NAME":"Codex GPT-5"}},"claim_id":'"$2"'}'; }
+  # The user_wait reports received so far, as "started:permission finished".
+  g52_seen() {
+    jq -r '.body | fromjson | .events[] | select(.step == "user_wait") | .state + (if .kind then ":" + .kind else "" end)' "$G45_LOG" 2>/dev/null \
+      | tr '\n' ' ' | sed 's/ $//'
+  }
+  # g52_settle <n> -- wait for n requests, then long enough for a wrong one.
+  g52_settle() { g45_wait "$1" > /dev/null; sleep 1.5; g52_seen; }
+  # The plugin's own records, without the pair.
+  g52_files() { (cd "$1/.stride" && ls -a | grep '^\.user-wait' | sed 's/\.4242\.777//' || :) | tr '\n' ' ' | sed 's/ $//'; }
+  g52_silent() { printf '%s|%s' "$G52_RC" "$G52_OUT"; }
+
+  # --- 52a: the registration ---
+  assert_eq "52a: the waiting hooks run for these events" \
+    "Interrupt=user-wait-end PermissionRequest=user-wait PreModelRequest=user-wait-end PreToolUse=user-wait SessionEnd=user-wait-end Stop=user-wait-end SubagentStop=user-wait-end" \
+    "$(jq -r '[.hooks | to_entries[] | .key as $e | .value[].hooks[] | select(.command | test("user-wait")) | $e + "=" + (.command | sub("^.*/hooks/stride-hook\\.sh "; ""))] | sort | join(" ")' "$HOOKS_JSON")"
+  assert_eq "52a: only the question tool has a matcher, and it is exact" "PreToolUse ^request_user_input\$" \
+    "$(jq -r '[.hooks | to_entries[] | .key as $e | .value[] | select([.hooks[].command | test("user-wait")] | any) | select(has("matcher")) | $e + " " + .matcher] | join("|")' "$HOOKS_JSON")"
+  assert_eq "52a: every one is synchronous, quoted and short: 3 s where Codex allows no more, else 5" "true" \
+    "$(jq -r '[.hooks | to_entries[] | .key as $e | .value[].hooks[] | select(.command | test("user-wait"))
+        | .type == "command" and .async == false and (.command | startswith("\"${PLUGIN_ROOT}\"/hooks/stride-hook.sh "))
+          and .timeout == (if $e == "Interrupt" or $e == "SessionEnd" then 3 else 5 end)] | all' "$HOOKS_JSON")"
+  assert_eq "52a: hooks.json has only the two top-level keys Codex accepts" "description hooks" \
+    "$(jq -r 'keys | join(" ")' "$HOOKS_JSON")"
+
+  # --- 52b (matrix row 0): a prompt and its answer ---
+  g45_reset; G52_D=$(g52_proj b1); g52_ask "$G52_D"
+  assert_eq "52b: the permission hook prints nothing, so Codex shows its normal prompt" "0|" "$(g52_silent)"
+  assert_eq "52b: a permission prompt reports one start of the kind permission" "started:permission" "$(g52_settle 1)"
+  g52_end "$G52_D" PreModelRequest
+  assert_eq "52b: the answer's hook prints nothing and exits 0" "0|" "$(g52_silent)"
+  assert_eq "52b: going on after the answer reports the end once" "started:permission finished" "$(g52_settle 2)"
+  assert_eq "52b: no record of the wait is left" "" "$(g52_files "$G52_D")"
+  g52_end "$G52_D" PreModelRequest; g52_end "$G52_D" Stop
+  assert_eq "52b: later events send no second end" "started:permission finished" "$(g52_settle 2)"
+  g45_reset; G52_D=$(g52_proj b2); g52_question "$G52_D"
+  assert_eq "52b: the question hook prints nothing and exits 0" "0|" "$(g52_silent)"
+  assert_eq "52b: a question reports one start of the kind question" "started:question" "$(g52_settle 1)"
+  g52_end "$G52_D" PreModelRequest
+  assert_eq "52b: a dismissed question is ended by the next event of the same agent" "started:question finished" "$(g52_settle 2)"
+  g45_reset; G52_D=$(g52_proj b3)
+  for _g52_t in request_user_input_async send_message_to_user_async Bash; do
+    g52_raw "$G52_D" user-wait "$(g52_in PreToolUse "" "$_g52_t")"
+  done
+  assert_eq "52b: a tool that does not wait for the user starts no wait" "|" "$(g52_settle 0)|$(g52_files "$G52_D")"
+
+  # --- 52c (matrix row 1): several prompts ---
+  g45_reset; G52_D=$(g52_proj c1); g52_ask "$G52_D"; g52_ask "$G52_D" helper1; g52_settle 1 > /dev/null
+  g52_end "$G52_D" PreModelRequest
+  assert_eq "52c: answering the first of two prompts reports no end" "started:permission" "$(g52_settle 1)"
+  g52_end "$G52_D" PreModelRequest helper1
+  assert_eq "52c: two open prompts report one end, after the last is answered" "started:permission finished" "$(g52_settle 2)"
+  g45_reset; G52_D=$(g52_proj c2); _g52_pids=""
+  for _g52_a in "" h1; do ( g52_ask "$G52_D" "$_g52_a" ) & _g52_pids="$_g52_pids $!"; done
+  # shellcheck disable=SC2086
+  wait $_g52_pids
+  assert_eq "52c: two prompts at the same moment report one start" "started:permission" "$(g52_settle 1)"
+  echo 1 > "$G45_ACT.sleep"
+  _g52_pids=""
+  for _g52_a in "" h1; do ( g52_end "$G52_D" PreModelRequest "$_g52_a" ) & _g52_pids="$_g52_pids $!"; done
+  # shellcheck disable=SC2086
+  wait $_g52_pids; sleep 0.2
+  # A further event while the end is on its way must not send a second one.
+  g52_end "$G52_D" PreModelRequest
+  assert_eq "52c: two answers at the same moment report one end" "started:permission finished" "$(g52_settle 3)"
+  g45_reset; G52_D=$(g52_proj c3)
+  g52_ask "$G52_D" h1; g52_settle 1 > /dev/null; g52_question "$G52_D"; g52_settle 2 > /dev/null
+  g52_end "$G52_D" PreModelRequest h1; g52_settle 2 > /dev/null; g52_end "$G52_D" PreModelRequest
+  assert_eq "52c: a question during a permission wait reports the new kind, and one end" \
+    "started:permission started:question finished" "$(g52_settle 3)"
+
+  # --- 52d (matrix row 2): ends without an answer ---
+  # g52_ends <label> <event> [agent] -- a wait of that agent, ended by that event.
+  g52_ends() {
+    g45_reset; G52_D=$(g52_proj d); g52_ask "$G52_D" "${3:-}"; g52_settle 1 > /dev/null; g52_end "$G52_D" "$2" "${3:-}"
+    assert_eq "$1" "0||started:permission finished|" "$(g52_silent)|$(g52_settle 2)|$(g52_files "$G52_D")"
+  }
+  g52_ends "52d: a refused prompt is ended by the next event of the same agent" PreModelRequest
+  g52_ends "52d: a refused prompt of a helper is ended by the helper's next event" PreModelRequest h1
+  g52_ends "52d: the end of the turn ends a wait that is still open" Stop
+  g52_ends "52d: an interrupted turn ends the wait" Interrupt
+  g52_ends "52d: a helper that stops ends its wait" SubagentStop h1
+  g45_reset; G52_D=$(g52_proj d2); g52_ask "$G52_D"; g52_ask "$G52_D" h1; g52_settle 1 > /dev/null; g52_end "$G52_D" SessionEnd
+  assert_eq "52d: the end of the session ends every wait" "started:permission finished|" "$(g52_settle 2)|$(g52_files "$G52_D")"
+  # The automatic reviewer or a remembered approval: PermissionRequest fires,
+  # nobody is asked, the tool runs and the agent goes on.
+  g45_reset; G52_D=$(g52_proj d3); g52_ask "$G52_D"; g52_settle 1 > /dev/null
+  g52_end "$G52_D" PreModelRequest "" '{"thread_id":"reviewer-thread"}'
+  assert_eq "52d: the automatic reviewer's own model request does not end the wait" "started:permission" "$(g52_settle 1)"
+  g52_end "$G52_D" PreModelRequest
+  assert_eq "52d: a request settled without the user is ended by the next event" "started:permission finished" "$(g52_settle 2)"
+  g45_reset; G52_D=$(g52_proj d4); g52_ask "$G52_D"; g52_end "$G52_D" PreModelRequest
+  assert_eq "52d: and one settled within the second is not reported" "" "$(g52_settle 0)"
+
+  # --- 52e (matrix row 3): work that is not the waiting agent going on ---
+  g45_reset; G52_D=$(g52_proj e); g45_stamp "$G52_D" 0; g52_ask "$G52_D"; g52_settle 1 > /dev/null
+  g52_raw "$G52_D" heartbeat-post "$(g52_in PostToolUse helper1)"
+  g52_end "$G52_D" PreModelRequest helper1; g52_end "$G52_D" SubagentStop helper1; g52_end "$G52_D" SubagentStop
+  assert_eq "52e: a helper's tool call does not end the main agent's wait" "started:permission" "$(g52_settle 1)"
+  g52_raw "$G52_D" heartbeat-post "$(g52_in PostToolUse)"
+  for _g52_x in '{"kind":"foreground_compaction"}' '{"kind":"background_compaction"}' '{"kind":null}' '{"kind":7}' \
+      '{"thread_id":null}' '{"thread_id":null,"session_id":null}' '{"session_id":null}'; do
+    g52_end "$G52_D" PreModelRequest "" "$_g52_x"
+  done
+  g52_end "$G52_D" UserPromptSubmit; g52_end "$G52_D" PostToolUse; g52_end "$G52_D" PreToolUse
+  assert_eq "52e: nor do another tool call, a compaction and a model request that names no thread" "started:permission" "$(g52_settle 1)"
+  g52_end "$G52_D" PreModelRequest
+  assert_eq "52e: the waiting agent's own next model request does" "started:permission finished" "$(g52_settle 2)"
+
+  # --- 52f (matrix row 4): the server ---
+  g45_reset; G52_D=$(g52_proj f1); echo 5 > "$G45_ACT.sleep"; g52_ask "$G52_D"
+  assert_eq "52f: a server that never answers does not delay the hook ($G52_MS ms)" "0||yes" \
+    "$(g52_silent)|$([ "$G52_MS" -lt 1500 ] && echo yes || echo no)"
+  g45_wait 1 > /dev/null; g52_end "$G52_D" PreModelRequest
+  assert_eq "52f: nor the hook of the answer ($G52_MS ms)" "0||yes" "$(g52_silent)|$([ "$G52_MS" -lt 1500 ] && echo yes || echo no)"
+  rm -f "$G45_ACT.sleep"
+  assert_eq "52f: the end of an unanswered start is still sent" "started:permission finished" "$(g52_settle 2)"
+  G52_D=$(g52_proj f2); sed 's/127\.0\.0\.1:[0-9]*/127.0.0.1:1/' "$G52_D/.stride_auth.md" > "$G52_D/a" && mv "$G52_D/a" "$G52_D/.stride_auth.md"
+  g52_ask "$G52_D"; _g52_r=$(g52_silent); g52_end "$G52_D" PreModelRequest
+  assert_eq "52f: a server that cannot be reached leaves the hook silent with exit 0" "0| 0|" "$_g52_r $(g52_silent)"
+  g45_reset; G52_D=$(g52_proj f3); echo 500 > "$G45_ACT.status"
+  g52_ask "$G52_D"; _g52_r=$(g52_silent); g52_settle 1 > /dev/null; g52_end "$G52_D" PreModelRequest
+  assert_eq "52f: a server error leaves the hook silent with exit 0" "0| 0|" "$_g52_r $(g52_silent)"
+  g52_settle 2 > /dev/null; rm -f "$G45_ACT.status"; g52_end "$G52_D" PreModelRequest h9
+  assert_eq "52f: an end the server failed on is sent again at the next event" "started:permission finished finished|" \
+    "$(g52_settle 3)|$(g52_files "$G52_D")"
+  g45_reset; G52_D=$(g52_proj f4); g52_ask "$G52_D"; g52_settle 1 > /dev/null
+  echo 409 > "$G45_ACT.status"; printf '{"error":"claim_expired"}' > "$G45_ACT.body"; g52_end "$G52_D" PreModelRequest; g52_settle 2 > /dev/null
+  assert_eq "52f: a claim that is over stops the reports as for a heartbeat" "0||4242:777|" \
+    "$(g52_silent)|$(cat "$G52_D/.stride/.heartbeat-stopped" 2>/dev/null)|$(g52_files "$G52_D")"
+  g45_reset; G52_D=$(g52_proj f5); echo 1 > "$G45_ACT.sleep"
+  g52_ask "$G52_D"; g45_wait 1 > /dev/null; g52_end "$G52_D" PreModelRequest; sleep 0.3
+  assert_eq "52f: an end during the start's post waits for it, and then goes out" "started:permission|started:permission finished" \
+    "$(g52_seen)|$(g52_settle 2)"
+  g45_reset; G52_D=$(g52_proj f6); printf 'dead.1\n' > "$G52_D/.stride/.user-wait-lock.4242.777"
+  g52_ask "$G52_D"; g45_wait 1 120 > /dev/null; sleep 0.5
+  assert_eq "52f: a lock left by a dead worker is taken over and released" "started:permission|no" \
+    "$(g52_seen)|$(g45_has "$G52_D/.stride/.user-wait-lock.4242.777")"
+
+  # --- 52g (matrix row 5): nothing to report to ---
+  g52_nothing() { # <label> <project>
+    g45_reset; g52_ask "$2"; _g52_r=$(g52_silent); sleep 1.5; _g52_r="$_g52_r $(g52_files "$2")"
+    g52_end "$2" PreModelRequest; sleep 0.5
+    assert_eq "52g: $1" "0|  0| 0 " "$_g52_r $(g52_silent) $(g45_count) $(g52_files "$2")"
+  }
+  G52_D=$(g52_proj g1); rm -f "$G52_D/.stride/.heartbeat-claim"
+  g52_nothing "nothing is sent without a claimed task" "$G52_D"
+  G52_D=$(g52_proj g2); printf "TASK_ID='4242'\n" > "$G52_D/.stride/.heartbeat-claim"
+  g52_nothing "nothing is sent for a claim that has no claim id" "$G52_D"
+  G52_D=$(g52_proj g3); printf '4242:777\n' > "$G52_D/.stride/.heartbeat-completed"
+  g52_nothing "nothing is sent for a completed task" "$G52_D"
+  G52_D=$(g52_proj g4); G52_ENV="STRIDE_LIVE_REPORTING=0"
+  g52_nothing "nothing is sent with live reporting off in the environment" "$G52_D"
+  G52_ENV=""
+  G52_D=$(g52_proj g5); printf 'live_reporting: off\n' > "$G52_D/.stride.md"
+  g52_nothing "nothing is sent with live reporting off in .stride.md" "$G52_D"
+  g45_reset; G52_D=$(g52_proj g6); g52_ask "$G52_D"; g52_settle 1 > /dev/null
+  printf 'live_reporting: off\n' > "$G52_D/.stride.md"; g52_end "$G52_D" PreModelRequest
+  assert_eq "52g: turned off during a wait, no end is sent and the record is cleared" "started:permission|" \
+    "$(g52_settle 1)|$(g52_files "$G52_D")"
+
+  # --- 52h: the claim's own end and the next claim ---
+  g45_reset; G52_D=$(g52_proj h1); g52_ask "$G52_D"; g52_ask "$G52_D" h1; g52_settle 1 > /dev/null
+  g52_post "$G52_D" 4242/complete PATCH '{"data":{"id":4242,"identifier":"W9001","needs_review":true},"hooks":[]}'
+  assert_eq "52h: completing the task clears the plugin's record of the wait" "4242:777|" \
+    "$(cat "$G52_D/.stride/.heartbeat-completed" 2>/dev/null)|$(g52_files "$G52_D")"
+  assert_eq "52h: and sends no end, as the server ends it" "started:permission" "$(g52_settle 1)"
+  g45_reset; G52_D=$(g52_proj h2); g52_ask "$G52_D"; g52_ask "$G52_D" h1; g52_settle 1 > /dev/null
+  printf '1\n' > "$G52_D/.stride/.user-wait-lock.4242.777"; printf '1\n' > "$G52_D/.stride/.user-wait-refused.4242.777"
+  g52_claim "$G52_D" 778
+  assert_eq "52h: the next claim starts with no wait open" "778|" \
+    "$(sed -n "s/^TASK_CLAIM_ID='\(.*\)'\$/\1/p" "$G52_D/.stride/.heartbeat-claim")|$(g52_files "$G52_D")"
+
+  # --- 52i (matrix row 6): an older server ---
+  for _g52_s in 422 404; do
+    g45_reset; G52_D=$(g52_proj i); g45_stamp "$G52_D" 0
+    echo "$_g52_s" > "$G45_ACT.status"; printf '{"error":"invalid_event"}' > "$G45_ACT.body"
+    g52_ask "$G52_D"; g52_settle 1 > /dev/null
+    g52_end "$G52_D" PreModelRequest; g52_ask "$G52_D"; g52_end "$G52_D" PreModelRequest
+    assert_eq "52i: a refusal by an older server stops the waiting signal for that claim ($_g52_s)" \
+      "started:permission|.user-wait-refused" "$(g52_settle 1)|$(g52_files "$G52_D")"
+    g45_reset; g45_stamp "$G52_D" -61; g45_run "$G52_D"
+    assert_eq "52i: heartbeats go on after an older server refused the waiting signal ($_g52_s)" "1|heartbeat|no" \
+      "$(g45_wait 1)|$(g45_last '.body | fromjson | .events[0].step')|$(g45_has "$G52_D/.stride/.heartbeat-stopped")"
+    g45_reset; g52_claim "$G52_D" 778; g45_wait 1 > /dev/null; g45_reset; g52_ask "$G52_D"
+    assert_eq "52i: the claim after a refusal tries the waiting signal again ($_g52_s)" "started:permission|778" \
+      "$(g52_settle 1)|$(g45_last '.body | fromjson | .claim_id')"
+  done
+
+  # --- 52j (matrix row 7): what is sent and stored ---
+  g45_reset; G52_D=$(g52_proj j)
+  G52_TAIL='],"client":{"plugin":"stride-codex","version":"'"$G45_VER"'"}}'
+  g52_ask "$G52_D" a1b2; g45_wait 1 > /dev/null; sleep 0.3
+  _g52_r=$(g45_last .body); _g52_rec=$(cat "$G52_D/.stride/.user-wait.4242.777.sub-a1b2" "$G52_D/.stride/.user-wait-on.4242.777" | tr '\n' ' ')
+  g52_end "$G52_D" PreModelRequest a1b2; g45_wait 2 > /dev/null; sleep 0.3
+  assert_eq "52j: the request body holds only the fields the waiting signal page lists" \
+    '{"claim_id":777,"events":[{"step":"user_wait","state":"started","kind":"permission"}'"$G52_TAIL"'|{"claim_id":777,"events":[{"step":"user_wait","state":"finished"}'"$G52_TAIL" \
+    "$_g52_r|$(g45_last .body)"
+  assert_eq "52j: it goes to the task's route with the token from .stride_auth.md" \
+    "POST /api/tasks/4242/activity Bearer $G45_TOKEN" "$(g45_last '.method + " " + .path + " " + .auth')"
+  assert_eq "52j: the records hold the kind alone" "permission permission " "$_g52_rec"
+  # A failed post writes a log line, so look with one present.
+  echo 500 > "$G45_ACT.status"; g52_ask "$G52_D"; g52_question "$G52_D"; g45_wait 3 > /dev/null; sleep 0.3
+  assert_contains "52j: a failed post is logged" "task=4242 step=user_wait http=500" "$(cat "$G52_D/.stride/heartbeat.log" 2>/dev/null)"
+  assert_eq "52j: no prompt text, command or tool name reaches the body, the log or a file" "none" \
+    "$(grep -rlE 'G52[A-Z]+SENTINEL|request_user_input' "$G45_LOG" "$G52_D/.stride" 2>/dev/null || echo none)"
+
+  # --- 52k (matrix row 8): broken hook input ---
+  # g52_bad <label> <stdin>... -- none of them starts or ends a wait.
+  g52_bad() {
+    local _l="$1" _i _bad=""
+    shift
+    g45_reset; G52_D=$(g52_proj k)
+    for _i in "$@"; do
+      g52_raw "$G52_D" user-wait "$_i"
+      [ "$(g52_silent)|$(g52_files "$G52_D")" = "0||" ] || _bad="$_bad start:[$_i]"
+    done
+    g52_ask "$G52_D"; g52_settle 1 > /dev/null
+    for _i in "$@"; do
+      g52_raw "$G52_D" user-wait-end "$_i"
+      [ "$(g52_silent)" = "0|" ] || _bad="$_bad end:[$_i]"
+    done
+    assert_eq "52k: $_l sends nothing and exits 0" "|started:permission|.user-wait-on .user-wait.main" \
+      "$_bad|$(g52_settle 1)|$(g52_files "$G52_D")"
+  }
+  g52_bad "empty hook input" "" " "
+  g52_bad "hook input that is not JSON" 'not json' '{"hook_event_name":"PermissionReq' '<x/>'
+  g52_bad "hook input without the expected fields" '{}' '[1]' '7' 'null' '"PermissionRequest"' '{"hook_event_name":7}' \
+    '{"tool_name":"request_user_input"}' '{"hook_event_name":"PreToolUse"}' '{"hook_event_name":"PreModelRequest"}' \
+    '{"hook_event_name":"PermissionRequest","agent_id":"../x"}' '{"hook_event_name":"PermissionRequest","agent_id":7}' \
+    '{"hook_event_name":"PermissionRequest","agent_id":"a.b"}' '{"hook_event_name":"PermissionRequest","agent_id":"ab\n"}' \
+    '{"hook_event_name":"Stop","agent_id":"../x"}' '{"hook_event_name":"PermissionRequest\n"}'
+
+  # --- 52l (integration): through hooks.json's own commands ---
+  # g52_event <project> <event> <input> -- every handler Codex would run for it.
+  g52_event() {
+    local _tool _m _cmd _out
+    _tool=$(printf '%s' "$3" | jq -r .tool_name)
+    while IFS=$'\t' read -r _m _cmd; do
+      case "$_m" in '-' | '*') : ;; *) grep -qE -- "$_m" <<< "$_tool" || continue ;; esac
+      _out=$(printf '%s' "$3" | PLUGIN_ROOT="$PORT_ROOT" CODEX_PROJECT_DIR="$1" bash -c "$_cmd" 2>&1) || G52_BAD="$G52_BAD $2:exit"
+      [ -z "$_out" ] || G52_BAD="$G52_BAD $2:printed"
+    done < <(jq -r --arg e "$2" '.hooks[$e][]? | (.matcher // "-") as $m | .hooks[] | $m + "\t" + .command' "$HOOKS_JSON")
+  }
+  g45_reset; G52_BAD=""; G52_D=$(g52_proj l); g45_stamp "$G52_D" 0
+  g52_event "$G52_D" PreToolUse "$(g52_in PreToolUse "" Bash '{"tool_input":{"command":"ls"}}')"
+  g52_event "$G52_D" PermissionRequest "$(g52_in PermissionRequest "" Bash)"; g52_settle 1 > /dev/null
+  g52_event "$G52_D" PostToolUse "$(g52_in PostToolUse "" Bash '{"tool_input":{"command":"ls"},"tool_response":{"stdout":""}}')"
+  g52_event "$G52_D" PreModelRequest "$(g52_in PreModelRequest)"; g52_settle 2 > /dev/null
+  g52_event "$G52_D" Stop "$(g52_in Stop)"
+  assert_eq "52l: the hooks run through hooks.json's own commands report one start and one end" "started:permission finished|" \
+    "$(g52_settle 2)|$G52_BAD"
+  g45_reset; g52_event "$G52_D" PreToolUse "$(g52_in PreToolUse "" request_user_input)"; g52_settle 1 > /dev/null
+  g52_event "$G52_D" Interrupt "$(g52_in Interrupt)"
+  assert_eq "52l: and the same for a question and an interrupted turn" "started:question finished|" "$(g52_settle 2)|$G52_BAD"
+
+  # --- 52m: the shared functions, the installers and the docs ---
+  G52_REF="$PORT_ROOT/../stride/hooks/stride-hook.sh"
+  if [ -f "$G52_REF" ] && grep -q '^stride_user_wait_sync() {' "$G52_REF"; then
+    for _g52_fn in stride_user_wait_read stride_user_wait_kind stride_user_wait_lock stride_user_wait_sync; do
+      _g52_a=$(awk -v f="$_g52_fn() {" '$0 == f {on=1} on {print} on && /^}$/ {exit}' "$HOOK_SCRIPT")
+      _g52_b=$(awk -v f="$_g52_fn() {" '$0 == f {on=1} on {print} on && /^}$/ {exit}' "$G52_REF")
+      assert_eq "52m: $_g52_fn is stride's, byte for byte" "same" \
+        "$([ -n "$_g52_a" ] && [ "$_g52_a" = "$_g52_b" ] && echo same || echo differs)"
+    done
+  else
+    echo "  SKIP: 52m: ../stride/hooks/stride-hook.sh is not beside this checkout"
+  fi
+  # Every handler of a registration, as "<event> <matcher> <script and phase> <timeout>".
+  g52_events() {
+    jq -r '[.hooks | to_entries[] | .key as $e | .value[] | (.matcher // "-") as $m | .hooks[]
+      | $e + " " + $m + " " + (.command | sub("^.*/hooks/"; "")) + " " + (.timeout | tostring) + (if .async == false then "" else " ASYNC" end)] | sort | join("|")' 2>/dev/null
+  }
+  G52_WANT=$(g52_events < "$HOOKS_JSON")
+  assert_eq "52m: install.sh prints every handler of hooks.json" "$G52_WANT" \
+    "$(sed -n '/{"hooks":{/,/^echo ""$/p' "$PORT_ROOT/install.sh" | INSTALL_DIR=/x bash | g52_events)"
+  assert_eq "52m: install.ps1 prints every handler of hooks.json" "$G52_WANT" \
+    "$(sed -n '/{"hooks":{/,/^Write-Host ""$/p' "$PORT_ROOT/install.ps1" \
+        | sed -n -e "s/^Write-Host '\(.*\)'\$/\1/p" \
+                 -e '/ -f (/{s/^Write-Host ("\(.*\)" -f .*$/\1/;s/""/"/g;s/{0}/\/x/g;s/{{/{/g;s/}}/}/g;p;}' | g52_events)"
+  assert_eq "52m: the README's registration holds every handler of hooks.json" "$G52_WANT" \
+    "$(awk '/^  ```json$/ {b = ""; on = 1; next} /^  ```$/ {if (on && b ~ /stride-stop-gate/) {print b; exit} on = 0} on {b = b $0 "\n"}' "$PORT_ROOT/README.md" | g52_events)"
+  assert_eq "52m: HOOK_RESEARCH.md names the version, what starts and ends a wait and what stays undetected" "4" \
+    "$(for _t in 'rust-v0.180.0' '### What starts a wait' '### What ends a wait' '### What stays undetected'; do
+         grep -qF -- "$_t" "$PORT_ROOT/docs/HOOK_RESEARCH.md" && echo y; done | wc -l | tr -d ' ')"
+  assert_eq "52m: the README, SECURITY.md and the CHANGELOG name the signal and the switch" "3" \
+    "$(for _t in README.md SECURITY.md CHANGELOG.md; do
+         grep -q '"step":"user_wait"' "$PORT_ROOT/$_t" && grep -q 'STRIDE_LIVE_REPORTING' "$PORT_ROOT/$_t" && echo y; done | wc -l | tr -d ' ')"
+
+  # --- 52n: break-it ---
+  # g52_break <sed script> -> a changed copy, or a path that does not exist.
+  g52_break() {
+    mkdir -p "$G52_DIR/bk/hooks"; cp -R "$PORT_ROOT/.codex-plugin" "$G52_DIR/bk/" 2>/dev/null
+    sed "$1" "$HOOK_SCRIPT" > "$G52_DIR/bk/hooks/stride-hook.sh"
+    if cmp -s "$G52_DIR/bk/hooks/stride-hook.sh" "$HOOK_SCRIPT"; then echo "$G52_DIR/UNCHANGED"; else echo "$G52_DIR/bk/hooks/stride-hook.sh"; fi
+  }
+  G52_BK=$(g52_break 's/ and \.thread_id == \.session_id then "main"/ then "main"/')
+  g45_reset; G52_D=$(g52_proj n1); g52_ask "$G52_D"; g52_settle 1 > /dev/null
+  g52_end "$G52_D" PreModelRequest "" '{"thread_id":"reviewer-thread"}' "$G52_BK"
+  assert_eq "52n: break-it -- without the thread check the reviewer's request ends the wait" "started:permission finished" "$(g52_settle 2)"
+  G52_BK=$(g52_break '/^               elif \.kind != "sampling" then ""$/d')
+  g45_reset; G52_D=$(g52_proj n2); g52_ask "$G52_D"; g52_settle 1 > /dev/null
+  g52_end "$G52_D" PreModelRequest "" '{"kind":"background_compaction"}' "$G52_BK"
+  assert_eq "52n: break-it -- without the kind check a compaction ends the wait" "started:permission finished" "$(g52_settle 2)"
+  G52_BK=$(g52_break '/^  STRIDE_POST_CODE=\$_code$/d')
+  g45_reset; G52_D=$(g52_proj n3); echo 422 > "$G45_ACT.status"; g52_ask "$G52_D" "" "$G52_BK"; g52_settle 1 > /dev/null
+  assert_eq "52n: break-it -- without the post's status code a refusal is not noticed" ".user-wait-on .user-wait.main" "$(g52_files "$G52_D")"
+
+  g45_reset
+  kill "$G52_SRV_PID" 2>/dev/null || :
+  wait "$G52_SRV_PID" 2>/dev/null || :
 fi
 
 echo ""

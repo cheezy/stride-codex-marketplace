@@ -141,9 +141,15 @@ else
 fi
 echo ""
 echo '       {"hooks":{'
-echo '         "PreToolUse":[{"matcher":"Agent","hooks":[{'
+echo '         "PreToolUse":[{"matcher":"Bash","hooks":[{'
+echo '           "type":"command","async":false,"timeout":15,'
+echo "           \"command\":\"$INSTALL_DIR/hooks/stride-hook.sh pre\"}]},"
+echo '           {"matcher":"Agent","hooks":[{'
 echo '           "type":"command","async":false,"timeout":5,'
 echo "           \"command\":\"$INSTALL_DIR/hooks/stride-hook.sh agent-step\"}]},"
+echo '           {"matcher":"^request_user_input$","hooks":[{'
+echo '           "type":"command","async":false,"timeout":5,'
+echo "           \"command\":\"$INSTALL_DIR/hooks/stride-hook.sh user-wait\"}]},"
 echo '           {"matcher":"*","hooks":[{'
 echo '           "type":"command","async":false,"timeout":5,'
 echo "           \"command\":\"$INSTALL_DIR/hooks/stride-hook.sh heartbeat\"}]}],"
@@ -158,7 +164,25 @@ echo '           "type":"command","async":false,"timeout":5,'
 echo "           \"command\":\"$INSTALL_DIR/hooks/stride-hook.sh heartbeat-post\"}]}],"
 echo '         "Stop":[{"hooks":[{'
 echo '           "type":"command","async":false,"timeout":10,'
-echo "           \"command\":\"$INSTALL_DIR/hooks/stride-stop-gate.sh\"}]}]}}"
+echo "           \"command\":\"$INSTALL_DIR/hooks/stride-stop-gate.sh\"}]},"
+echo '           {"hooks":[{'
+echo '           "type":"command","async":false,"timeout":5,'
+echo "           \"command\":\"$INSTALL_DIR/hooks/stride-hook.sh user-wait-end\"}]}],"
+echo '         "PermissionRequest":[{"hooks":[{'
+echo '           "type":"command","async":false,"timeout":5,'
+echo "           \"command\":\"$INSTALL_DIR/hooks/stride-hook.sh user-wait\"}]}],"
+echo '         "PreModelRequest":[{"hooks":[{'
+echo '           "type":"command","async":false,"timeout":5,'
+echo "           \"command\":\"$INSTALL_DIR/hooks/stride-hook.sh user-wait-end\"}]}],"
+echo '         "SubagentStop":[{"hooks":[{'
+echo '           "type":"command","async":false,"timeout":5,'
+echo "           \"command\":\"$INSTALL_DIR/hooks/stride-hook.sh user-wait-end\"}]}],"
+echo '         "Interrupt":[{"hooks":[{'
+echo '           "type":"command","async":false,"timeout":3,'
+echo "           \"command\":\"$INSTALL_DIR/hooks/stride-hook.sh user-wait-end\"}]}],"
+echo '         "SessionEnd":[{"hooks":[{'
+echo '           "type":"command","async":false,"timeout":3,'
+echo "           \"command\":\"$INSTALL_DIR/hooks/stride-hook.sh user-wait-end\"}]}]}}"
 echo ""
 echo "  5. Approve the hook when Codex prompts. Hook definitions are trust-hash"
 echo "     pinned, so a fresh approval is required after any update that changes"

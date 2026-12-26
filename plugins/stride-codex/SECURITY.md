@@ -129,6 +129,37 @@ skipped steps just before a completion, and `explorer`, `planner` or
   0.
 - **Opt-out:** the heartbeat's opt-outs turn them off too.
 
+## The waiting signal
+
+While a task is claimed, the hooks tell the server when Codex asks the user
+something and when the agent goes on (W3389, a port of stride W3378).
+
+- **Request:** `POST /api/tasks/<id>/activity` with the heartbeat's headers,
+  hosts, token handling and 2-second limit, and the body
+  `{"claim_id":<n>,"events":[<event>],"client":{"plugin":"stride-codex","version":"<v>"}}`.
+  `<event>` is one of three fixed texts:
+  `{"step":"user_wait","state":"started","kind":"permission"}`, the same with
+  `"kind":"question"`, and `{"step":"user_wait","state":"finished"}`.
+- **What is read:** from the hook input, inside `jq`, the event's name,
+  whether the tool is `request_user_input`, the kind of a model request, whether
+  its thread is the session's own, and `agent_id`, checked against a fixed
+  charset. Codex passes the whole input, which holds the command and the
+  prompt; nothing else of it reaches a shell variable, a file or a request.
+- **Never sent, logged or stored:** the prompt or question, the answer, the
+  command, the tool's name and the session or thread id. `agent_id` is only part
+  of a local file's name; it is never sent.
+- **It gives no permission decision.** The `PermissionRequest` hook prints
+  nothing and exits 0 whatever happens, so Codex shows its own prompt.
+- **Local files:** `.stride/.user-wait.<task>.<claim>.<main or sub-agent_id>`
+  and `.stride/.user-wait-on.<task>.<claim>` (the word `permission` or
+  `question`), `.stride/.user-wait-lock.*` (a process number) and
+  `.stride/.user-wait-refused.*` (a marker). Log lines are tagged
+  `step=user_wait` and carry the heartbeat's fixed fields only.
+- **What reaches the model:** nothing beyond the heartbeat's stop message after
+  a `409`.
+- **Opt-out:** the heartbeat's opt-outs, such as `STRIDE_LIVE_REPORTING=0`,
+  turn it off too.
+
 ## Other network calls
 
 - **Attachment download** (on a successful claim): the files the claimed task

@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.54.0] - 2026-12-26
+
+**To update from 1.53.1:** update your copy as the README describes, start a new Codex session, and trust the hooks when Codex asks: it does not run the changed ones until you do. With an `.agents/` install, before you start that session, also replace the Stride entries in your `~/.codex/hooks.json` (or the project's `.codex/hooks.json`) with the registration the installer prints.
+
+### Added
+
+- **The waiting signal** (W3389, a port of stride W3378). While a task is claimed, the hooks tell Stride when Codex stops to ask you something and when it goes on, so the agent's card on `/agents` shows **Waiting for you**. New handlers on `PermissionRequest` and on `PreToolUse` for the question tool `request_user_input` start a wait; new handlers on `PreModelRequest`, `SubagentStop`, `Interrupt`, `Stop` and `SessionEnd` end it. They give no permission decision: they print nothing and exit 0, so Codex's own prompt and your answer are unchanged.
+- **What is sent.** `POST /api/tasks/:id/activity` with `{"step":"user_wait","state":"started","kind":"permission"}` (or `"question"`), and `{"step":"user_wait","state":"finished"}` once the last open prompt is over. Never the prompt, the answer, a command or a tool's name. A server that does not know the signal answers `404` or `422`; the hooks then send no more of them for that claim, and the heartbeats go on.
+- **How to turn it off.** `STRIDE_LIVE_REPORTING=0`, or a `live_reporting: off` line in `.stride.md`, as for the heartbeat.
+- **Codex asks you to trust the hooks again** after this update, because their definitions changed, and does not run the changed ones until you do.
+- `docs/HOOK_RESEARCH.md` records what starts and ends a wait and what stays undetected, read in Codex's published source at tag `rust-v0.180.0`. Codex was not installed, so none of it was tried in a running session. Before Codex 0.164.0, which has no `PreModelRequest`, a wait lasts until the turn, the subagent or the session ends.
+
+### Fixed
+
+- **Codex 0.140.0 and later refused the plugin's hooks file** (W3389). These versions accept no unknown top-level key in a hooks file, and `hooks/hooks.json` held its notes under `_comment`, so by Codex's source none of the bundled hooks was loaded: no loop state, no heartbeat and no Stop gate. The notes are now under `description`, which Codex knows from 0.143.0 on; 0.140, 0.141 and 0.142 still refuse the file, so update Codex if you run one of them; the notes stay in the file because they explain the handlers beside them. A registration copied from an installer never had the key.
+- **The registration the installers and the README print is complete** (W3389). It left out the `PreToolUse` guard on `Bash`, so an `.agents/` install did not refuse a Stride call that hides its response, and never reported that a completion had started. A test now compares all three with `hooks/hooks.json`. With an `.agents/` install, replace your old entries with the new registration, as above.
+
 ## [1.53.1] - 2026-12-24
 
 ### Fixed

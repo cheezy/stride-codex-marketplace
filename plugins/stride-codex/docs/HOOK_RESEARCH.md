@@ -1,11 +1,13 @@
 # Codex CLI hook research
 
 This file keeps the evidence behind decisions in this port that depend on how
-Codex CLI itself behaves. Each finding carries one of three labels:
+Codex CLI itself behaves. Each finding carries one of four labels:
 
 - **measured**: seen in a running Codex CLI session, with the version named;
 - **documented**: read in Codex's published documentation, which may lag or
   lead the installed release;
+- **source**: read in Codex's published source code at a named release tag,
+  so true of that release as far as it was read correctly, but not seen running;
 - **unmeasured**: neither observed nor settled by the documentation. An
   unmeasured result is a question, never a fact, and nothing here is built on
   one.
@@ -55,6 +57,10 @@ waiting for it, which is configuration, not input.
 
 Whether a live `Stop` payload carries an undocumented field, the way Claude
 Code's `background_tasks` turned out to, is **unmeasured**.
+
+**Later note (W3389, 2026-12-26).** `agent_id` and `agent_type` are no longer
+only on those two events: in `rust-v0.180.0` the tool, permission and model
+request events of a spawned subagent carry them too. `Stop` still names no agent.
 
 ### Decisions
 
@@ -182,5 +188,124 @@ board and no real credentials:
    Ready column, add a task, and confirm the agent claims it without user input;
    then complete a `needs_review` task, approve it on the board, and confirm the
    loop carries on.
+
+Record the Codex version and the date beside the result.
+
+---
+
+## W3389: what starts and ends a wait for the user
+
+Recorded 2026-12-26 for the waiting signal, a port of stride W3378: the hooks
+tell Stride when Codex asks the user something and when the agent goes on. The
+porting guide asks a port to find out which events its runtime has and never to
+guess a start.
+
+### Method
+
+- **Codex CLI version: not installed.** No `codex` binary was on the machine
+  where this was done, so nothing below is **measured**, and no approval prompt
+  was opened under any approval setting.
+- Everything below is labelled **source** unless it says otherwise, and was read
+  at tag `rust-v0.180.0`, released 2026-12-23. The hooks page,
+  <https://learn.chatgpt.com/docs/hooks>, was read on 2026-12-26.
+- Which release first had an event was read in the same source at a number of
+  tags from 0.130.0 to 0.180.0.
+- The hook suite's Test Group 52 runs the hooks with input written from these
+  schemas. It shows what the hooks do with such input, not that Codex sends it.
+
+### What starts a wait
+
+| What Codex does | Event | Kind |
+|---|---|---|
+| Asks for an approval (a command, a patch, an MCP tool, the network) | `PermissionRequest` | `permission` |
+| Asks a question with `request_user_input` | `PreToolUse` with that `tool_name` | `question` |
+
+- `PermissionRequest` runs before the prompt is shown. A hook that prints nothing
+  leaves the prompt as it is; printing a decision would answer it, so ours prints
+  nothing.
+- It does not run for a call that a rule allows or forbids outright.
+- **It also runs when nobody is asked**: before the automatic reviewer looks at
+  the request, and before Codex finds that the user already approved it for the
+  session. Its input does not say so. The report waits one second, which hides a
+  remembered approval of a quick command; a longer one shows as a wait until the
+  agent goes on.
+- `request_user_input` blocks until it is answered and has no
+  `PermissionRequest`. `request_user_input_async` and
+  `send_message_to_user_async` return at once, so they start no wait; that is why
+  the matcher is the exact name.
+
+### What ends a wait
+
+Codex has no event for the answer itself.
+
+| What happened | The next event of the agent that asked |
+|---|---|
+| Yes | `PostToolUse` if the tool succeeds, then `PreModelRequest` |
+| No, and the agent may go on | `PreModelRequest`; no `PostToolUse` |
+| The question is answered or dismissed | `PreModelRequest` |
+| The user stops the turn (main agent) | `Interrupt` |
+| The turn ends | `Stop`, or `SubagentStop` for a subagent |
+| The session closes | `SessionEnd` |
+
+- **`PreModelRequest` is the main end.** It runs before each model request, once
+  every tool call of the last response is done, so it cannot come while a prompt
+  of that response is open. It is in the source from 0.164.0 on and not in
+  0.163.0. An older version ignores the unknown event, so there a wait lasts
+  until one of the other events.
+- Its input has a `kind`. Only `sampling` is the agent going on; the two
+  compaction kinds are ignored.
+- **Whose request it is.** A spawned subagent's carries `agent_id`. The automatic
+  reviewer and Codex's other internal agents carry none, but their `thread_id`
+  differs from `session_id`, and the main agent's is equal to it. So a request
+  with no `agent_id` ends the main agent's wait only when the two are equal.
+- `PostToolUse` ends nothing: it does not run after a no, and another call of the
+  same agent, or a subagent's, can finish while the prompt is open.
+- `UserPromptSubmit` ends nothing: its input has no `thread_id`, so it cannot be
+  told from one of an internal agent, and a prompt of the user's is followed by a
+  `PreModelRequest`.
+- `Stop` with no `agent_id` is the main agent's. A spawned subagent runs
+  `SubagentStop`; the automatic reviewer and the other internal subagents run
+  neither (`run_turn_stop_hooks` returns first); and the memory worker's `Stop`
+  skips the hooks of a user, a project and a plugin
+  (`runs_for_memory_consolidation`).
+- `Interrupt` and `SessionEnd` run for the main agent only, and Codex cuts their
+  timeout to 3 seconds. A version that does not know an event ignores it.
+
+### What stays undetected
+
+- **A wait that nobody had to answer**, as above, cannot be told from a real one.
+- **How long the user took.** After a yes the wait ends when the approved tool is
+  done, not when the user said yes.
+- **A subagent stopped at its prompt** has no event: no `Interrupt`, no
+  `PreModelRequest`. Its record stays until that subagent goes on, the session
+  closes, the task completes or the next claim.
+- **A prompt of a command that runs on in the background** can open while the
+  agent goes on, so that agent's next model request ends the wait too early.
+- **Not reported at all:** a question written as plain text, a form that an MCP
+  server opens (elicitation), and the asynchronous question tools.
+- **Two sessions in one project directory** share the record of the main agent.
+
+### The hooks file's top-level keys
+
+From 0.140.0 on Codex refuses a hooks file with a top-level key it does not
+know. `hooks` is known in every one of these versions and `description` from
+0.143.0 on. `hooks/hooks.json` had its notes under `_comment`, so these versions
+refused the whole file; the notes are now its `description`. A file with `hooks`
+alone would also load in 0.140, 0.141 and 0.142. The notes stay because they are
+what a reader of the file needs beside the handlers, and an update to 0.143.0 or
+later ends the problem.
+
+### Look again when
+
+Once Codex CLI is installed somewhere it can run, in a scratch project with a
+claimed task on a test server:
+
+1. Check that the plugin's hooks are listed and ask to be trusted.
+2. Under each approval setting, with the automatic reviewer on and off, open a
+   prompt and answer it with yes, yes for the session, no, and stop. Note which
+   events ran, with `jq -c '[.hook_event_name, .kind, (.agent_id != null)]'`.
+   Never keep the whole input: it holds the command and the prompt.
+3. Do the same for a question in Plan mode and for a prompt of a subagent.
+4. Compare the start and end on the agent's card with what was on the screen.
 
 Record the Codex version and the date beside the result.

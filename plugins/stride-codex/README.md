@@ -252,11 +252,11 @@ The `stride-creating-tasks` skill also documents the optional `parent_goal` fiel
 
 ## Hook Execution
 
-**Codex CLI does have a hook system** (stable since rust-v0.124.0), and this plugin registers one hook script — see [The Stride hook surface](#the-stride-hook-surface) below. That script records loop state, downloads a claimed task's attachments and sends the claim heartbeat; **it never executes a `.stride.md` section.** Executing those remains the agent's job: it reads the file and runs each command via shell.
+**Codex CLI does have a hook system** (stable since rust-v0.124.0), and this plugin registers two hook scripts — see [The Stride hook surface](#the-stride-hook-surface) below. `hooks/stride-hook.sh` records loop state, downloads a claimed task's attachments and reports the claim's heartbeat, steps and waits for the user; `hooks/stride-stop-gate.sh` is the `Stop` gate. **Neither executes a `.stride.md` section.** Executing those remains the agent's job: it reads the file and runs each command via shell.
 
 ### The Stride hook surface
 
-`hooks/hooks.json` registers **seven** handlers: a `PreToolUse` handler on the
+`hooks/hooks.json` registers **fourteen** handlers: a `PreToolUse` handler on the
 `Bash` matcher running `hooks/stride-hook.sh pre` (the stdout-preservation
 guard), a `PostToolUse` handler on the `Bash` matcher running
 `hooks/stride-hook.sh post`, a `PreToolUse` and a `PostToolUse` handler on the
@@ -264,8 +264,9 @@ guard), a `PostToolUse` handler on the `Bash` matcher running
 agent-step` and `agent-step-post` (see [The step events](#the-step-events)), a
 `PreToolUse` and a `PostToolUse` handler on every tool (`*`) running
 `hooks/stride-hook.sh heartbeat` and `heartbeat-post` (see
-[The heartbeat](#the-heartbeat)), and a `Stop` handler
-running `hooks/stride-stop-gate.sh`. Codex discovers a plugin-bundled
+[The heartbeat](#the-heartbeat)), a `Stop` handler
+running `hooks/stride-stop-gate.sh`, and the seven handlers of
+[The waiting signal](#the-waiting-signal). Codex discovers a plugin-bundled
 `hooks/hooks.json` by default, alongside `~/.codex/hooks.json`,
 `<repo>/.codex/hooks.json` and the `config.toml` `[hooks]` tables.
 
@@ -502,6 +503,60 @@ is in, so its live card on `/agents` shows the current step and the time in it
   complete events reach the board. A completion command the guard passes but
   whose request then never runs still sends `complete started`.
 
+#### The waiting signal
+
+While you hold a claim, the hooks tell Stride when Codex stops to ask you
+something and when it goes on, so the agent's card on `/agents` shows
+**Waiting for you** (W3389, a port of stride W3378).
+
+- **When it starts.** Before Codex asks for an approval (`PermissionRequest`),
+  as a wait of the kind `permission`, and before it asks a question with its
+  question tool (`PreToolUse` for `request_user_input`), as one of the kind
+  `question`. The report goes out a second later, so a request that is settled
+  at once is not shown.
+- **When it ends.** When the agent that asked goes on, which is its next model
+  request (`PreModelRequest`), whatever you answered; when you stop the turn
+  (`Interrupt`); when the turn or that subagent ends (`Stop`, `SubagentStop`);
+  and when the session closes (`SessionEnd`). With several prompts open it ends
+  once, when the last is over. A tool call never ends it, since a subagent, or
+  another call of the same agent, can finish while a prompt is open.
+- **What is sent.** `POST /api/tasks/<id>/activity` with the heartbeat's
+  headers, token handling and hosts, and one of these events in the step
+  events' body: `{"step":"user_wait","state":"started","kind":"permission"}`,
+  the same with `"kind":"question"`, or `{"step":"user_wait","state":"finished"}`.
+  Never the prompt, the command, the tool's name or your answer.
+- **Never in the way.** The hooks print nothing and always exit 0, so Codex
+  shows its own prompt and your answer stands. The post runs in the background
+  with a 2-second limit.
+- **An older server.** One that does not know the signal answers `404` or
+  `422`. The hooks then send no more waiting signals for that claim, and the
+  heartbeats go on.
+- **Turning it off.** The heartbeat's opt-outs turn it off too:
+  `STRIDE_LIVE_REPORTING` set to `0`, `false`, `off` or `no`, or a
+  `live_reporting: off` line in `.stride.md` outside a code fence.
+- **Which Codex.** `PreModelRequest` is in Codex from 0.164.0 on. An older
+  version ignores that entry, so there a wait lasts until the turn, the subagent
+  or the session ends, or you stop the turn. After an update Codex asks you to
+  trust the changed hooks again and does not run them until you do.
+
+What it cannot promise. All of this was read in Codex's published source and
+documentation, not seen in a running session; `docs/HOOK_RESEARCH.md` (W3389)
+has the details:
+
+- **A wait that nobody had to answer.** Codex runs the approval hook also when
+  its automatic reviewer or an approval you already gave for the session settles
+  the request. If the agent does not go on within a second, the card shows a
+  wait until it does.
+- **A little long.** After a yes the wait lasts until the approved command is
+  done, or runs on in the background, because Codex has no event for the answer.
+- **A subagent you stop at its prompt** has no event of its own. Its wait lasts
+  until that subagent works again, the session closes, the task completes or the
+  next claim.
+- **Not seen at all:** a question written as plain text, a question tool that
+  does not wait for you, and a form that an MCP server opens.
+- **Two sessions in one project directory** share `.stride/`, so one session
+  going on can end the other's wait.
+
 #### Attachments in the workflow
 
 The download only helps if the agents look at it, so the workflow hands it on.
@@ -637,7 +692,7 @@ There are two install shapes, and they differ here:
   do; `${PLUGIN_ROOT}` is set for you.
 - **`.agents/` install (both installers, and the manual instructions above).**
   This is a loose tree rather than a plugin bundle, so `.agents/hooks/` is
-  **not** scanned and `${PLUGIN_ROOT}` is not set. Register the handler once,
+  **not** scanned and `${PLUGIN_ROOT}` is not set. Register the handlers once,
   by hand, with an absolute path — in `~/.codex/hooks.json` for a global
   install or `<repo>/.codex/hooks.json` for a project-local one:
 
@@ -646,11 +701,33 @@ There are two install shapes, and they differ here:
     "hooks": {
       "PreToolUse": [
         {
+          "matcher": "Bash",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "/absolute/path/to/.agents/hooks/stride-hook.sh pre",
+              "async": false,
+              "timeout": 15
+            }
+          ]
+        },
+        {
           "matcher": "Agent",
           "hooks": [
             {
               "type": "command",
               "command": "/absolute/path/to/.agents/hooks/stride-hook.sh agent-step",
+              "async": false,
+              "timeout": 5
+            }
+          ]
+        },
+        {
+          "matcher": "^request_user_input$",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "/absolute/path/to/.agents/hooks/stride-hook.sh user-wait",
               "async": false,
               "timeout": 5
             }
@@ -711,6 +788,76 @@ There are two install shapes, and they differ here:
               "command": "/absolute/path/to/.agents/hooks/stride-stop-gate.sh",
               "async": false,
               "timeout": 10
+            }
+          ]
+        },
+        {
+          "hooks": [
+            {
+              "type": "command",
+              "command": "/absolute/path/to/.agents/hooks/stride-hook.sh user-wait-end",
+              "async": false,
+              "timeout": 5
+            }
+          ]
+        }
+      ],
+      "PermissionRequest": [
+        {
+          "hooks": [
+            {
+              "type": "command",
+              "command": "/absolute/path/to/.agents/hooks/stride-hook.sh user-wait",
+              "async": false,
+              "timeout": 5
+            }
+          ]
+        }
+      ],
+      "PreModelRequest": [
+        {
+          "hooks": [
+            {
+              "type": "command",
+              "command": "/absolute/path/to/.agents/hooks/stride-hook.sh user-wait-end",
+              "async": false,
+              "timeout": 5
+            }
+          ]
+        }
+      ],
+      "SubagentStop": [
+        {
+          "hooks": [
+            {
+              "type": "command",
+              "command": "/absolute/path/to/.agents/hooks/stride-hook.sh user-wait-end",
+              "async": false,
+              "timeout": 5
+            }
+          ]
+        }
+      ],
+      "Interrupt": [
+        {
+          "hooks": [
+            {
+              "type": "command",
+              "command": "/absolute/path/to/.agents/hooks/stride-hook.sh user-wait-end",
+              "async": false,
+              "timeout": 3
+            }
+          ]
+        }
+      ],
+      "SessionEnd": [
+        {
+          "hooks": [
+            {
+              "type": "command",
+              "command": "/absolute/path/to/.agents/hooks/stride-hook.sh user-wait-end",
+              "async": false,
+              "timeout": 3
             }
           ]
         }

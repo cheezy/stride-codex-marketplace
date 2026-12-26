@@ -14,7 +14,9 @@
 # of stride W3188/W3189) and the session signal (W3262, a port of stride
 # W3261): the `heartbeat` and `heartbeat-post` phases, which never read stdin
 # and post at most once a minute - the heartbeat while a task is claimed, the
-# session signal while none is.
+# session signal while none is; and the posts to a claimed task's activity
+# route: the step events (W3274), the hook outcomes (W3282) and the waiting
+# signal (W3389).
 #
 # Three properties a later reader must not undo:
 #
@@ -37,6 +39,9 @@
 #      either. The `heartbeat-post` phase (PostToolUse, every tool) prints one
 #      thing only, and only once after a 409 took the claim away: the fixed
 #      stop-message document, which carries no decision and blocks nothing.
+#      `user-wait` (PermissionRequest, and PreToolUse for a question) and
+#      `user-wait-end` print nothing at all: output there would answer the
+#      user's own prompt.
 #
 #   2. It never reads `.stride/.last-api-response.json`. See
 #      own_call_response_payload below — that file is the documented hazard
@@ -117,7 +122,7 @@ PHASE="${1:-}"
 # agent run each hook command as its own shell call, and each of those calls
 # fires this heartbeat. See README.md "The heartbeat".
 case "$PHASE" in
-  heartbeat | heartbeat-post | agent-step | agent-step-post | hook-outcome)
+  heartbeat | heartbeat-post | agent-step | agent-step-post | hook-outcome | user-wait | user-wait-end)
     PROJECT_DIR="${CODEX_PROJECT_DIR:-${CLAUDE_PROJECT_DIR:-}}"
     if [ -z "$PROJECT_DIR" ]; then
       _walk="$PWD"
@@ -160,6 +165,8 @@ STRIDE_OUTCOME_TID=""
 STRIDE_OUTCOME_CID=""
 STRIDE_OUTCOME_ATTEMPT=""
 STRIDE_OUTCOME_REVIEW=""
+# (W3389) The status code of the last activity post, read by the waiting signal.
+STRIDE_POST_CODE=""
 
 STRIDE_HEARTBEAT_INTERVAL=60
 STRIDE_HEARTBEAT_UA='curl/8.0 (stride-heartbeat)'
@@ -441,6 +448,7 @@ stride_heartbeat_send() {
     [0-9][0-9][0-9]) : ;;
     *) _code=000 ;;
   esac
+  STRIDE_POST_CODE=$_code
   [ "$_code" = "000" ] && STRIDE_ACTIVITY_DOWN=1
   _err=$(grep -oE '"error"[[:space:]]*:[[:space:]]*"[a-z_]{1,40}"' "$_resp" 2>/dev/null | head -n 1 | sed 's/.*"\([a-z_]*\)"$/\1/')
   case "$_code" in
@@ -788,11 +796,12 @@ stride_step_post_claim() {
   local _dir="$PROJECT_DIR/.stride" _m
   case "$1:$2" in *[!0-9:]* | :* | *:) return 0 ;; esac
   # (W3280) And the hook outcome attempt files of any other pair, so a new
-  # claim counts its attempts from 1 again.
-  for _m in "$_dir"/.step-sent.* "$_dir"/.agent-step.* "$_dir"/.hook-attempt.*; do
+  # claim counts its attempts from 1 again. (W3378) And its waiting records.
+  for _m in "$_dir"/.step-sent.* "$_dir"/.agent-step.* "$_dir"/.hook-attempt.* "$_dir"/.user-wait*; do
     [ -e "$_m" ] || [ -L "$_m" ] || continue
     case "$_m" in
       "$_dir/.step-sent.$1.$2."* | "$_dir/.agent-step.$1.$2."* | "$_dir/.hook-attempt.$1.$2."*) : ;;
+      "$_dir/.user-wait.$1.$2."* | "$_dir/.user-wait-on.$1.$2" | "$_dir/.user-wait-lock.$1.$2" | "$_dir/.user-wait-refused.$1.$2") : ;;
       *) rm -f "$_m" 2>/dev/null ;;
     esac
   done
@@ -949,9 +958,9 @@ stride_hook_outcome_end() {
 # {state: finished, duration_ms} after it returns. Any other subagent type, or
 # a dispatch with no claimed task, posts nothing.
 #
-# THIS IS THE ONE STDIN-READING PATH ABOVE THE BASH PATH. The Agent tool input
-# carries the prompt and description, which can hold task text and tokens. jq
-# reads stdin itself and prints only tool_input.subagent_type and the
+# This path and the waiting signal below are the only ones above the Bash path
+# that read stdin. The Agent tool input carries the prompt and description,
+# which can hold task text and tokens. jq reads stdin itself and prints only tool_input.subagent_type and the
 # top-level tool_use_id, each checked against a charset inside jq; nothing else
 # ever reaches a shell variable, a file or a request. tool_use_id is only a
 # local file key: it is never sent. Without jq the path posts nothing.
@@ -1207,6 +1216,209 @@ if [ "$PHASE" = "agent-step" ] && [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
 fi
 if [ "$PHASE" = "agent-step-post" ] && [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
   stride_agent_step_main post
+  exit 0
+fi
+
+# --- (W3389) The waiting signal ----------------------------------------------
+# A port of stride W3378. hooks.json runs `user-wait` when Codex is about to ask
+# the user something (PermissionRequest, and PreToolUse for the question tool
+# request_user_input) and `user-wait-end` on the events that mean the asking
+# agent went on (docs/HOOK_RESEARCH.md, "What starts and ends a wait"). While a
+# task is claimed the server is told {step: user_wait, state: started, kind}
+# when the first prompt opens and {state: finished} when the last one is
+# answered.
+#
+# A hook only changes small files under .stride/ and starts a background
+# worker. T is the task id and C the claim id; every file is one line:
+#   .user-wait.T.C.<agent>   permission or question: that agent has a prompt
+#                            open. <agent> is main or sub-<agent_id>.
+#   .user-wait-on.T.C        the kind the server was told; no file, no wait
+#   .user-wait-lock.T.C      held by one worker for one compare and one post
+#   .user-wait-refused.T.C   an older server refused: no more for this claim
+# The worker compares the first two under the lock and posts the difference, so
+# an end never goes out before its start, prompts opened together send one
+# start, and a prompt opened during an end is put right by its own worker.
+#
+# Only the event name, whether the tool is request_user_input, the kind of model
+# request and whose it is are taken from the hook input, inside jq. Without jq
+# the path sends nothing. It never prints: output here could answer the prompt.
+# The next four functions are stride's, byte for byte (Group 52 checks it).
+
+# The first line of $1, or nothing when it is not a plain file.
+stride_user_wait_read() {
+  local _l=""
+  if [ -f "$1" ] && [ ! -L "$1" ]; then
+    { IFS= read -r _l < "$1"; } 2>/dev/null || :
+  fi
+  printf '%s' "${_l%$'\r'}"
+}
+
+# What the open records under prefix $1 add up to: question when any agent asks
+# one, else permission, or nothing when no prompt is open. A name with a dot
+# after the prefix is a temp file still being written.
+stride_user_wait_kind() {
+  local _f _a _want=""
+  for _f in "$1"*; do
+    _a=${_f#"$1"}
+    case "$_a" in
+      *.*) continue ;;
+      main | sub-*) : ;;
+      *) continue ;;
+    esac
+    case "$(stride_user_wait_read "$_f")" in
+      question) _want=question ;;
+      permission) [ -n "$_want" ] || _want=permission ;;
+    esac
+  done
+  printf '%s' "$_want"
+}
+
+# Takes lock file $1 with owner token $2, waiting up to 30 seconds. A holder
+# makes one post of at most 2 seconds, so an owner unchanged for 5 is dead.
+stride_user_wait_lock() {
+  local _seen _prev="" _same=0 _i=0
+  while [ "$_i" -lt 150 ]; do
+    if ( set -C; printf '%s\n' "$2" > "$1" ) 2>/dev/null; then return 0; fi
+    _seen=$(stride_user_wait_read "$1")
+    if [ "$_seen" = "$_prev" ]; then
+      _same=$((_same + 1))
+    else
+      _prev=$_seen
+      _same=0
+    fi
+    if [ "$_same" -ge 25 ]; then
+      rm -f "$1" 2>/dev/null || return 1
+      _same=0
+    fi
+    sleep 0.2
+    _i=$((_i + 1))
+  done
+  return 1
+}
+
+# The worker, always in the background: task $1, claim $2, after $3 seconds.
+stride_user_wait_sync() {
+  local _d="$PROJECT_DIR/.stride" _me="$$.$RANDOM" _p _on _lock _refused _want _was _ev
+  _p="$_d/.user-wait.$1.$2."
+  _on="$_d/.user-wait-on.$1.$2"
+  _lock="$_d/.user-wait-lock.$1.$2"
+  _refused="$_d/.user-wait-refused.$1.$2"
+  [ "$3" = "0" ] || sleep "$3"
+  stride_user_wait_lock "$_lock" "$_me" || return 0
+  _want=$(stride_user_wait_kind "$_p")
+  _was=$(stride_user_wait_read "$_on")
+  if [ "$_want" != "$_was" ] && [ ! -e "$_refused" ]; then
+    _ev='{"step":"user_wait","state":"finished"}'
+    [ -z "$_want" ] || _ev="{\"step\":\"user_wait\",\"state\":\"started\",\"kind\":\"$_want\"}"
+    # A start is noted before it goes out: one that got no answer may still
+    # have arrived, so its end must be sent too.
+    if [ -z "$_want" ] || stride_heartbeat_stamp "$_on" "$_want"; then
+      STRIDE_POST_CODE=""
+      # In the foreground of this background worker: the lock covers the post.
+      stride_step_post "$1" user_wait "$_ev" fg "$2" -
+      case "$STRIDE_POST_CODE" in
+        404 | 422)
+          # A server that does not know the signal. The heartbeats go on.
+          stride_heartbeat_stamp "$_refused" 1 || :
+          rm -f "$_p"* "$_on" 2>/dev/null
+          ;;
+        # No answer: an end is tried again at the next ending event.
+        '' | 000 | 429 | 5[0-9][0-9]) : ;;
+        *) [ -n "$_want" ] || rm -f "$_on" 2>/dev/null ;;
+      esac
+    fi
+  fi
+  [ "$(stride_user_wait_read "$_lock")" = "$_me" ] && rm -f "$_lock" 2>/dev/null
+  return 0
+}
+
+# Prints `<event>/<kind>/<agent>` from the hook input on stdin. <kind> is empty
+# unless the event opens a prompt. <agent> is empty for an agent_id outside its
+# charset, and for a model request that is not the waiting agent going on: a
+# compaction, or one of Codex's own agents, such as the automatic reviewer,
+# which carries no agent_id but whose thread is not the session's. \z, not $:
+# jq's $ also matches before a trailing newline.
+stride_user_wait_input() {
+  command -v jq > /dev/null 2>&1 || return 0
+  jq -r '
+    def ok($re): if type == "string" and test($re) then . else "" end;
+    if type == "object" then
+      (.hook_event_name | ok("^[A-Za-z]{1,32}\\z")) as $ev
+      | (if .agent_id == null then "main"
+         else (.agent_id | ok("^[A-Za-z0-9_-]{1,64}\\z") | if . == "" then "" else "sub-" + . end) end) as $who
+      | $ev
+      + "/" + (if $ev == "PermissionRequest" then "permission"
+               elif $ev == "PreToolUse" and .tool_name == "request_user_input" then "question"
+               else "" end)
+      + "/" + (if $ev != "PreModelRequest" then $who
+               elif .kind != "sampling" then ""
+               elif .agent_id != null then $who
+               elif (.thread_id | type) == "string" and .thread_id == .session_id then "main"
+               else "" end)
+    else empty end' 2>/dev/null | head -n 1
+  return 0
+}
+
+# $1 is start or end. Never fails.
+stride_user_wait_main() {
+  local _d="$PROJECT_DIR/.stride" _f _any="" _t _c _p _on _in _ev _kind _agent _gone=""
+  if [ "$1" = "end" ]; then
+    # Nothing open, the usual case: leave before the input or the claim is read.
+    for _f in "$_d"/.user-wait.* "$_d"/.user-wait-on.*; do
+      if [ -e "$_f" ]; then _any=1; break; fi
+    done
+    [ -n "$_any" ] || return 0
+  fi
+  if ! stride_step_gate ""; then
+    # The claim ended or reporting is off: forget the wait, send nothing.
+    [ "$1" = "end" ] && rm -f "$_d"/.user-wait.* "$_d"/.user-wait-on.* 2>/dev/null
+    return 0
+  fi
+  _t=$STRIDE_GATE_TID
+  _c=$STRIDE_GATE_CID
+  _p="$_d/.user-wait.$_t.$_c."
+  _on="$_d/.user-wait-on.$_t.$_c"
+  [ "$1" = "start" ] && [ -e "$_d/.user-wait-refused.$_t.$_c" ] && return 0
+  [ -t 0 ] && return 0
+  _in=$(stride_user_wait_input)
+  case "$_in" in */*/*) : ;; *) return 0 ;; esac
+  _ev=${_in%%/*}; _in=${_in#*/}
+  _kind=${_in%%/*}; _agent=${_in#*/}
+  [ -n "$_agent" ] || return 0
+  if [ "$1" = "start" ]; then
+    [ -n "$_kind" ] || return 0
+    stride_heartbeat_stamp "$_p$_agent" "$_kind" || return 0
+    # A second later, so a prompt that is settled at once is not shown.
+    ( stride_user_wait_sync "$_t" "$_c" 1 ) < /dev/null > /dev/null 2>&1 &
+    return 0
+  fi
+  case "$_ev:$_agent" in
+    SessionEnd:*)
+      for _f in "$_p"*; do
+        [ -e "$_f" ] && rm -f "$_f" 2>/dev/null && _gone=1
+      done
+      ;;
+    SubagentStop:main) return 0 ;;
+    PreModelRequest:* | SubagentStop:* | Interrupt:* | Stop:*)
+      [ -e "$_p$_agent" ] && rm -f "$_p$_agent" 2>/dev/null && _gone=1
+      ;;
+    *) return 0 ;;
+  esac
+  # A record went away, or an earlier end got no answer.
+  if [ -n "$_gone" ] || { [ -e "$_on" ] && [ -z "$(stride_user_wait_kind "$_p")" ]; }; then
+    ( stride_user_wait_sync "$_t" "$_c" 0 ) < /dev/null > /dev/null 2>&1 &
+  fi
+  return 0
+}
+
+# Silent, exit 0, the post in the background, and no redirection on the call,
+# all for the reasons given at the agent-step dispatch above.
+if [ "$PHASE" = "user-wait" ] && [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
+  stride_user_wait_main start
+  exit 0
+fi
+if [ "$PHASE" = "user-wait-end" ] && [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
+  stride_user_wait_main end
   exit 0
 fi
 
@@ -2650,6 +2862,10 @@ record_completed_claim() {
   else
     rm -f "$_tmp" 2>/dev/null
   fi
+  # (W3389) After the marker, so a waiting-signal worker still running is
+  # stopped by its gate. No end is sent: completing the task ends the wait.
+  rm -f "$PROJECT_DIR/.stride/.user-wait.$_tid.$_cid."* \
+    "$PROJECT_DIR/.stride/.user-wait-on.$_tid.$_cid" 2>/dev/null
   return 0
 }
 

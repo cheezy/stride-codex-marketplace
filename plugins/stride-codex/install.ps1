@@ -198,9 +198,15 @@ else {
 }
 Write-Host ""
 Write-Host '       {"hooks":{'
-Write-Host '         "PreToolUse":[{"matcher":"Agent","hooks":[{'
+Write-Host '         "PreToolUse":[{"matcher":"Bash","hooks":[{'
+Write-Host '           "type":"command","async":false,"timeout":15,'
+Write-Host ("           ""command"":""{0}/hooks/stride-hook.sh pre""}}]}}," -f ($InstallDir -replace '\\','/'))
+Write-Host '           {"matcher":"Agent","hooks":[{'
 Write-Host '           "type":"command","async":false,"timeout":5,'
 Write-Host ("           ""command"":""{0}/hooks/stride-hook.sh agent-step""}}]}}," -f ($InstallDir -replace '\\','/'))
+Write-Host '           {"matcher":"^request_user_input$","hooks":[{'
+Write-Host '           "type":"command","async":false,"timeout":5,'
+Write-Host ("           ""command"":""{0}/hooks/stride-hook.sh user-wait""}}]}}," -f ($InstallDir -replace '\\','/'))
 Write-Host '           {"matcher":"*","hooks":[{'
 Write-Host '           "type":"command","async":false,"timeout":5,'
 Write-Host ("           ""command"":""{0}/hooks/stride-hook.sh heartbeat""}}]}}]," -f ($InstallDir -replace '\\','/'))
@@ -215,7 +221,25 @@ Write-Host '           "type":"command","async":false,"timeout":5,'
 Write-Host ("           ""command"":""{0}/hooks/stride-hook.sh heartbeat-post""}}]}}]," -f ($InstallDir -replace '\\','/'))
 Write-Host '         "Stop":[{"hooks":[{'
 Write-Host '           "type":"command","async":false,"timeout":10,'
-Write-Host ("           ""command"":""{0}/hooks/stride-stop-gate.sh""}}]}}]}}}}" -f ($InstallDir -replace '\\','/'))
+Write-Host ("           ""command"":""{0}/hooks/stride-stop-gate.sh""}}]}}," -f ($InstallDir -replace '\\','/'))
+Write-Host '           {"hooks":[{'
+Write-Host '           "type":"command","async":false,"timeout":5,'
+Write-Host ("           ""command"":""{0}/hooks/stride-hook.sh user-wait-end""}}]}}]," -f ($InstallDir -replace '\\','/'))
+Write-Host '         "PermissionRequest":[{"hooks":[{'
+Write-Host '           "type":"command","async":false,"timeout":5,'
+Write-Host ("           ""command"":""{0}/hooks/stride-hook.sh user-wait""}}]}}]," -f ($InstallDir -replace '\\','/'))
+Write-Host '         "PreModelRequest":[{"hooks":[{'
+Write-Host '           "type":"command","async":false,"timeout":5,'
+Write-Host ("           ""command"":""{0}/hooks/stride-hook.sh user-wait-end""}}]}}]," -f ($InstallDir -replace '\\','/'))
+Write-Host '         "SubagentStop":[{"hooks":[{'
+Write-Host '           "type":"command","async":false,"timeout":5,'
+Write-Host ("           ""command"":""{0}/hooks/stride-hook.sh user-wait-end""}}]}}]," -f ($InstallDir -replace '\\','/'))
+Write-Host '         "Interrupt":[{"hooks":[{'
+Write-Host '           "type":"command","async":false,"timeout":3,'
+Write-Host ("           ""command"":""{0}/hooks/stride-hook.sh user-wait-end""}}]}}]," -f ($InstallDir -replace '\\','/'))
+Write-Host '         "SessionEnd":[{"hooks":[{'
+Write-Host '           "type":"command","async":false,"timeout":3,'
+Write-Host ("           ""command"":""{0}/hooks/stride-hook.sh user-wait-end""}}]}}]}}}}" -f ($InstallDir -replace '\\','/'))
 Write-Host ""
 Write-Host "  5. Approve the hook when Codex prompts. Hook definitions are trust-hash"
 Write-Host "     pinned, so a fresh approval is required after any update that changes"
