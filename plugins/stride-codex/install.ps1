@@ -224,7 +224,7 @@ Write-Host '           "type":"command","async":false,"timeout":10,'
 Write-Host ("           ""command"":""{0}/hooks/stride-stop-gate.sh""}}]}}," -f ($InstallDir -replace '\\','/'))
 Write-Host '           {"hooks":[{'
 Write-Host '           "type":"command","async":false,"timeout":5,'
-Write-Host ("           ""command"":""{0}/hooks/stride-hook.sh user-wait-end""}}]}}]," -f ($InstallDir -replace '\\','/'))
+Write-Host ("           ""command"":""{0}/hooks/stride-hook.sh user-wait-stop""}}]}}]," -f ($InstallDir -replace '\\','/'))
 Write-Host '         "PermissionRequest":[{"hooks":[{'
 Write-Host '           "type":"command","async":false,"timeout":5,'
 Write-Host ("           ""command"":""{0}/hooks/stride-hook.sh user-wait""}}]}}]," -f ($InstallDir -replace '\\','/'))

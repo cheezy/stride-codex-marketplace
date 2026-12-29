@@ -89,6 +89,7 @@ Whether you arrive here from a creation intent or the build loop, **a claim fail
 2. **`.stride.md`** -- Contains hook commands for each lifecycle phase
    - If missing: Ask user to create it
    - Verify sections exist: `## before_doing`, `## after_doing`, `## before_review`, `## after_review`, `## after_goal`
+   - If `.stride` is a link, stop: ask for a real folder.
 
 3. **The exploratory-testing environment, when that plugin is installed.** Step 6.5 later dispatches sessions against a running app, and its safety gate needs an affirmative that **only the user can give** — this workflow may neither supply nor infer it, and once the loop begins it may not prompt between steps. **Here is the one point where asking is legal, so ask here or never, in one question.** Why no later step can ask: `docs/orchestrator-rationale.md` § Why Step 0 Is the Only Place to Ask. Read `.exploratory.md` first: when it loads, the question shows its base URL, allowed hosts and probe harness command verbatim, asks the user to confirm them for this session, and asks only for the facts it lacks. Without it, the question asks as before — whether the target is a system the user is **authorized to test and is not production** (force an explicit answer — never default to authorized), **how to reach it** (base URL, launch command, or host — an answer that lets a host and port be named, because Step 6.5's `ALLOWED_HOSTS` line is built from it, or one that says the target has no network surface and is driven only through a local command), and **a probe harness command or test accounts with roles** (pointers, never credentials) — and says saving them in `.exploratory.md` makes later sessions a confirmation. Only confirmed file values and the user's answers are recorded, by 3a–3e below.
 
@@ -1301,8 +1302,8 @@ Some defects live between a goal's tasks — one child's staging against another
        # If .stride_auth.md lists more than one token, pick the production one (skip any "Local" line):
        STRIDE_API_TOKEN=$(grep -iE 'api token' "$AUTH" | grep -iv local | grep -oE 'stride_[A-Za-z0-9_/+=.-]+' | head -n1)
        rm -f "$GS_TREE"
-       GS_CODE=$(curl -s --max-time 10 -o "$GS_TREE" -w '%{http_code}' \
-         -H "Authorization: Bearer $STRIDE_API_TOKEN" \
+       GS_CODE=$(curl -q -s --max-time 10 -o "$GS_TREE" -w '%{http_code}' \
+         -H @<(printf 'Authorization: Bearer %s\n' "$STRIDE_API_TOKEN") \
          "$STRIDE_API_URL/api/tasks/$GS_GOAL/tree?response_view=slim")
        case "$GS_CODE" in
          2??) jq -r --arg me "$GS_IDENT" --arg id "$GS_ID" '
@@ -1880,8 +1881,8 @@ TASK_ID=$(jq -r '.data.id // .data.identifier' "$PAYLOAD_SRC" 2>/dev/null)
 # Write the compact status straight to the canonical file with -o (no stdout to truncate),
 # then parse from disk.
 STATUS_FILE="$ROOT/.stride/.after-goal-status.json"
-curl -s --max-time 10 -o "$STATUS_FILE" \
-  -H "Authorization: Bearer $STRIDE_API_TOKEN" \
+curl -q -s --max-time 10 -o "$STATUS_FILE" \
+  -H @<(printf 'Authorization: Bearer %s\n' "$STRIDE_API_TOKEN") \
   "$STRIDE_API_URL/api/tasks/$TASK_ID/after_goal_status"
 
 if jq -e . "$STATUS_FILE" > /dev/null 2>&1 && [ "$(jq -r '.after_goal_armed // false' "$STATUS_FILE")" = "true" ]; then
@@ -1925,11 +1926,12 @@ DURATION_MS=$((END_TIME - START_TIME))
 5. **POST**: Forward the captured result to the server:
 
 ```bash
-curl -X PATCH "$STRIDE_API_URL/api/tasks/$GOAL_ID/after_goal" \
-  -H "Authorization: Bearer $STRIDE_API_TOKEN" \
+curl -q -X PATCH "$STRIDE_API_URL/api/tasks/$GOAL_ID/after_goal" \
+  -H @<(printf 'Authorization: Bearer %s\n' "$STRIDE_API_TOKEN") \
   -H "Content-Type: application/json" \
-  -d "$(jq -n --arg out "$OUTPUT" --argjson ec "$EXIT_CODE" --argjson ms "$DURATION_MS" \
-    '{exit_code: $ec, output: $out, duration_ms: $ms}')"
+  --connect-timeout 5 --max-time 60 \
+  -d @<(jq -n --arg out "$OUTPUT" --argjson ec "$EXIT_CODE" --argjson ms "$DURATION_MS" \
+    '{exit_code: $ec, output: $out, duration_ms: $ms}')
 ```
 
 A `2xx` with `exit_code == 0` transitions the parent goal to Done. A `2xx` with `exit_code != 0` records the failure on the goal's `after_goal_attempts` audit log and leaves the goal In Progress for the user to investigate and re-trigger.

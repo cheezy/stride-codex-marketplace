@@ -167,7 +167,7 @@ echo '           "type":"command","async":false,"timeout":10,'
 echo "           \"command\":\"$INSTALL_DIR/hooks/stride-stop-gate.sh\"}]},"
 echo '           {"hooks":[{'
 echo '           "type":"command","async":false,"timeout":5,'
-echo "           \"command\":\"$INSTALL_DIR/hooks/stride-hook.sh user-wait-end\"}]}],"
+echo "           \"command\":\"$INSTALL_DIR/hooks/stride-hook.sh user-wait-stop\"}]}],"
 echo '         "PermissionRequest":[{"hooks":[{'
 echo '           "type":"command","async":false,"timeout":5,'
 echo "           \"command\":\"$INSTALL_DIR/hooks/stride-hook.sh user-wait\"}]}],"

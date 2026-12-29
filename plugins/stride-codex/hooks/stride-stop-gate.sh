@@ -258,17 +258,18 @@ fi
 [ -n "$PROJECT_DIR" ] || PROJECT_DIR="."
 # <<< project root (D410)
 
-LOOP_STATE_FILE="$PROJECT_DIR/.stride/.loop-state.json"
+STRIDE_DIR="$PROJECT_DIR/.stride"
+LOOP_STATE_FILE="$STRIDE_DIR/.loop-state.json"
 # (W3326) The session's skip list, read only through stride-skip-list.sh, which
 # validates every identifier. A task on it is never named claimable here.
-SKIP_FILE="$PROJECT_DIR/.stride/.session-skip"
+SKIP_FILE="$STRIDE_DIR/.session-skip"
 # The helper sits beside this script. Parameter expansion, not dirname: nothing
 # at top level may run an external command before the jq check.
 case "$0" in
   */*) SKIP_HELPER="${0%/*}/stride-skip-list.sh" ;;
   *) SKIP_HELPER="./stride-skip-list.sh" ;;
 esac
-BLOCK_COUNTER_FILE="$PROJECT_DIR/.stride/.stop-gate-blocks"
+BLOCK_COUNTER_FILE="$STRIDE_DIR/.stop-gate-blocks"
 # W2181. The claim pointer: which task this session most recently claimed and
 # has not completed. Written by the recorder's before_doing arm and cleared by
 # it on every claim, so it answers exactly one question — is a claim open right
@@ -280,7 +281,7 @@ BLOCK_COUNTER_FILE="$PROJECT_DIR/.stride/.stop-gate-blocks"
 # separate file from the loop state on purpose: the two records answer
 # opposite questions and the gate's two block conditions must not be able to
 # read each other's evidence.
-CLAIM_STATE_FILE="$PROJECT_DIR/.stride/.claim-state.json"
+CLAIM_STATE_FILE="$STRIDE_DIR/.claim-state.json"
 
 # --- Counter helpers ----------------------------------------------------
 # Plain text, one line, "<identifier> <count>". Not JSON: the read needs no
@@ -318,7 +319,7 @@ reset_counter() {
 # before any of them is what makes that claim true — beside the counter write
 # it would have closed only the last of the three. The sibling recorder
 # refuses a symlinked .stride for the same reason.
-if [ -L "$PROJECT_DIR/.stride" ]; then
+if [ -L "$STRIDE_DIR" ]; then
   permit ".stride is a symlink, so the loop state could not be read safely"
 fi
 
@@ -357,8 +358,8 @@ fi
 # decides, with its own API check. A waiting record that is ours but does not
 # parse or validate is reported as an unsanctioned stop — never a crash and
 # never a block — unless a claim is held, when the held-claim rule decides.
-CONTINUOUS_MODE_FILE="$PROJECT_DIR/.stride/.continuous-mode"
-CONTINUOUS_WAITING_FILE="$PROJECT_DIR/.stride/.continuous-waiting"
+CONTINUOUS_MODE_FILE="$STRIDE_DIR/.continuous-mode"
+CONTINUOUS_WAITING_FILE="$STRIDE_DIR/.continuous-waiting"
 if [ -f "$CONTINUOUS_WAITING_FILE" ] && [ -f "$CONTINUOUS_MODE_FILE" ]; then
   _cw_current=$(printf '%s' "$INPUT" | jq -r 'try (if (.session_id | type) == "string" then .session_id else "" end) catch ""' 2>/dev/null || printf '')
   [ -n "$_cw_current" ] || _cw_current="${CODEX_SESSION_ID:-}"
@@ -532,11 +533,15 @@ command -v curl > /dev/null 2>&1 || permit "curl is not available"
 
 # Resolvers duplicated locally rather than sourcing stride-hook.sh, which would
 # execute its whole file scope on every session end.
+# (D601) The same rules as that file's stride_heartbeat_auth_url and
+# stride_heartbeat_auth_token: https, or plain http to this computer only, and
+# characters that cannot start a new header line. Anything else prints nothing.
 resolve_stride_api_url() {
   local _auth="$PROJECT_DIR/.stride_auth.md" _url=""
-  if [ -f "$_auth" ]; then
-    _url=$(grep -E '\*\*API URL:\*\*' "$_auth" 2>/dev/null | grep -oE 'https?://[A-Za-z0-9._:/-]+' | head -n 1 || true)
-  fi
+  [ -f "$_auth" ] || return 0
+  _url=$(grep -E '\*\*API URL:\*\*' "$_auth" 2>/dev/null | grep -oE '`https?://[^`]*|https?://[^`<>)"[:space:]]+' | head -n 1 | tr -d '`' || true)
+  _url=${_url%/}
+  printf '%s' "$_url" | grep -qE '^(https://[A-Za-z0-9._:-]+|http://(localhost|127\.0\.0\.1)(:[0-9]+)?)(/[A-Za-z0-9._/-]*)?$' || return 0
   printf '%s' "$_url"
 }
 
@@ -545,9 +550,11 @@ resolve_stride_api_url() {
 # Prints on stdout so it is ONLY ever captured in $( ); never logged.
 resolve_stride_api_token() {
   local _auth="$PROJECT_DIR/.stride_auth.md" _tok=""
-  if [ -f "$_auth" ]; then
-    _tok=$(grep -E '\*\*API Token:\*\*' "$_auth" 2>/dev/null | grep -oE '`[^`]+`' | head -n 1 | tr -d '`' || true)
-  fi
+  [ -f "$_auth" ] || return 0
+  _tok=$(grep -E '\*\*API Token:\*\*' "$_auth" 2>/dev/null | grep -oE '`[^`]+`' | head -n 1 | tr -d '`' || true)
+  case "$_tok" in
+    '' | *[!A-Za-z0-9._~+/=-]*) return 0 ;;
+  esac
   printf '%s' "$_tok"
 }
 
@@ -557,41 +564,6 @@ _token=$(resolve_stride_api_token)
 if [ -z "$_api_base" ] || [ -z "$_token" ]; then
   permit "no API URL or token could be resolved"
 fi
-
-# Refuse to put a bearer token on the wire in CLEARTEXT to anywhere but
-# loopback. Scoped honestly: this guards against MISCONFIGURATION and a passive
-# observer, NOT against an attacker who can edit .stride_auth.md — anyone who
-# can rewrite the API URL line can equally read the token line beside it.
-# Host extraction in RFC 3986 order, because each step closes a way to smuggle
-# a non-loopback host past the check: authority, then userinfo (drop through
-# the LAST '@'), then IPv6 brackets (splitting on the first ':' would reduce
-# every bracketed host to "["), then the port, then trailing dots, then case.
-_auth_part="${_api_base#*://}"
-_auth_part="${_auth_part%%/*}"
-_auth_part="${_auth_part##*@}"
-case "$_auth_part" in
-  \[*\]*) _host="${_auth_part%%\]*}]" ;;
-  *)      _host="${_auth_part%%:*}" ;;
-esac
-while case "$_host" in *.) true ;; *) false ;; esac; do _host="${_host%.}"; done
-_host=$(printf '%s' "$_host" | tr '[:upper:]' '[:lower:]')
-case "$_api_base" in
-  https://*) ;;
-  http://*)
-    case "$_host" in
-      localhost|\[::1\]|::1) ;;
-      # Only genuine numeric loopback octets — NOT the 127.* glob, which also
-      # matches names like 127.evil.example that resolve wherever DNS says.
-      127.*)
-        if ! printf '%s' "$_host" | grep -qE '^127(\.(25[0-5]|2[0-4][0-9]|[01]?[0-9]?[0-9])){3}$'; then
-          permit "the API base URL uses cleartext http to the non-loopback host $_host"
-        fi
-        ;;
-      *) permit "the API base URL uses cleartext http to the non-loopback host $_host" ;;
-    esac
-    ;;
-  *) permit "the API base URL has no recognised scheme" ;;
-esac
 
 # -s and 2>/dev/null together: no progress meter, and no curl error line
 # carrying the Authorization header can reach fd 2 either.
@@ -610,9 +582,17 @@ else
   _req_url="$_api_base/api/tasks/next?response_view=slim"
 fi
 
+# (D601) curl's options that keep a request to this computer out of a proxy,
+# for an http address only: the resolvers let http through for this computer
+# alone, and --noproxy would replace the user's own no_proxy list for https.
+# Used unquoted, so that it adds two arguments or none.
+stride_no_proxy() {
+  case "$1" in http://*) printf '%s' '--noproxy localhost,127.0.0.1' ;; esac
+}
+
 gate_get() {
-  curl -s --connect-timeout 3 --max-time 5 -w '\n%{http_code}' \
-    -H "Authorization: Bearer $_token" \
+  printf 'Authorization: Bearer %s\n' "$_token" | curl -q -s --globoff $(stride_no_proxy "$_api_base") \
+    --proto '=http,https' --connect-timeout 3 --max-time 5 -w '\n%{http_code}' -H @- \
     "$1" 2>/dev/null || printf ''
 }
 
@@ -627,13 +607,13 @@ gate_get() {
 # below are the ones this gate always made.
 _skip_sid=''
 _excl=''
-if [ "$GATE_MODE" != "held" ] && [ -f "$SKIP_FILE" ] && [ -f "$PROJECT_DIR/.stride/.continuous-mode" ]; then
+if [ "$GATE_MODE" != "held" ] && [ -f "$SKIP_FILE" ] && [ -f "$CONTINUOUS_MODE_FILE" ]; then
   _sk_current=$(printf '%s' "$INPUT" | jq -r 'try (if (.session_id | type) == "string" then .session_id else "" end) catch ""' 2>/dev/null || printf '')
   [ -n "$_sk_current" ] || _sk_current="${CODEX_SESSION_ID:-}"
   [ -n "$_sk_current" ] || _sk_current="${CLAUDE_SESSION_ID:-}"
   _sk_mode_sid=$(jq -r 'try (if type == "object" and (.session_id | type) == "string"
                                and (.session_id | test("\\A[A-Za-z0-9_-]+\\z")) then .session_id else "" end) catch ""' \
-    "$PROJECT_DIR/.stride/.continuous-mode" 2>/dev/null || printf '')
+    "$CONTINUOUS_MODE_FILE" 2>/dev/null || printf '')
   if [ "$_sk_mode_sid" = "unknown" ]; then
     _skip_sid=unknown
   elif [ -n "$_sk_mode_sid" ] && [ "$_sk_mode_sid" = "$_sk_current" ]; then
@@ -812,15 +792,15 @@ fi
 if [ -e "$BLOCK_COUNTER_FILE" ] && [ ! -f "$BLOCK_COUNTER_FILE" ]; then
   permit "the block counter is not a regular file, so a block could not be bounded"
 fi
-if ! mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null; then
+if ! mkdir -p "$STRIDE_DIR" 2>/dev/null; then
   permit "the .stride directory could not be created"
 fi
-# Staged in the destination directory under noclobber, then renamed, so the
+# Staged in the destination directory under a new name (D601), then renamed, so the
 # stat guards above are not the only thing standing between a swapped path and
 # a truncating redirect. The read-back below remains the actual guarantee.
-_ctr_tmp="$BLOCK_COUNTER_FILE.$$"
-if ! ( set -o noclobber; printf '%s %s\n' "$COUNTER_KEY" "$((_count + 1))" > "$_ctr_tmp" ) 2>/dev/null; then
-  rm -f "$_ctr_tmp" 2>/dev/null || true
+_ctr_tmp=$(mktemp "$BLOCK_COUNTER_FILE.XXXXXX" 2>/dev/null) || _ctr_tmp=''
+if [ -z "$_ctr_tmp" ] || ! printf '%s %s\n' "$COUNTER_KEY" "$((_count + 1))" 2>/dev/null > "$_ctr_tmp"; then
+  [ -z "$_ctr_tmp" ] || rm -f "$_ctr_tmp" 2>/dev/null || true
   permit "the block count could not be recorded, and an uncounted block cannot be bounded"
 fi
 if ! mv -f "$_ctr_tmp" "$BLOCK_COUNTER_FILE" 2>/dev/null; then

@@ -6,6 +6,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.55.0] - 2026-12-29
+
+**To update from 1.54.0:** update your copy as the README describes, start a new Codex session, and trust the hooks when Codex asks: it does not run the changed ones until you do. With an `.agents/` install, replace the registration first with the one the installer and the README print. **If your `.stride.md` holds the diff upload block from `stride-completing-tasks`, copy it again**: the old one shows the token and the diff to other programs on your computer.
+
+### Added
+
+- **A turn that ends while the agent holds a task shows Waiting for you** (W3407, a port of stride W3405). A question written as plain text started no wait, since only an approval prompt and the question tool did. Now `Stop` starts one too, with `{"step":"user_wait","state":"started","kind":"question"}`, 15 seconds after the turn ended, whatever the agent's last message says; the hook never reads that message. The main agent's next model request, `Interrupt` and `SessionEnd` end it, and with an open prompt it is one wait.
+- **What sends nothing.** A stop that the Stop gate refuses, an agent that goes on within the 15 seconds, and a turn that ends while a subagent or a shell command still works. Codex's `Stop` lists neither, so the hooks keep that themselves: subagents from `PreModelRequest` and `SubagentStop`, commands from `PreToolUse` and `PostToolUse`, which Codex runs only once a command has ended. After the last subagent stops the 15 seconds begin again. Before Codex 0.164.0, which has no `PreModelRequest`, the end of a turn starts no wait.
+- **What Codex cannot tell** is in the README's "The waiting signal" and in `docs/HOOK_RESEARCH.md`: an agent that ends with a report shows as waiting too, and a command that was refused or ended unseen, or a subagent that failed or was interrupted, hides the wait until the claim or the session ends. Codex was not installed, so none of this was tried in a running session.
+
+### Security
+
+These are the fixes of stride 1.103.0 that apply to this port (D601, a port of stride D599 and D600).
+
+- **The hooks and scripts no longer put the token in curl's arguments**, where other programs on the computer could read it. The Stop gate still did. curl now gets it on standard input in every request, ignores your curl settings file and has a time limit.
+- **The diff upload block for `## after_doing` keeps the token and the diff out of curl's arguments too.** The token goes on standard input and the diff in a private temporary file that is deleted afterwards. The upload also has a time limit now; it had none.
+- **The commands the skills have the agent type do the same.** Creating, completing and checking a task, and reporting `after_goal`, now give curl the token and the body in files (`@<(…)`), so these commands need `bash` or `zsh`. They also ignore your curl settings file, and all have a time limit.
+- **The hooks, the scripts and the upload block refuse plain `http`**, unless the address is exactly `localhost` or `127.0.0.1`. The Stop gate also took other addresses of this computer. An address or token with a character that does not belong is refused whole, where it used to be cut short.
+- A request from the hooks, the scripts or the upload block to a server on your own computer no longer goes through a proxy set in your environment.
+- **The hooks no longer write through a link in the project folder.** A project made by someone else could hold a link in place of one of the plugin's state files, and a hook would overwrite the file it pointed at, before any task was claimed. State files are now written to a temporary file and renamed into place, or created only where nothing exists. The log and the skip list are appended to only while they are regular files. The hook also removes the links in `.stride` before every shell command, for the files the agent's own commands write there.
+- **A `.stride` folder that is itself a link is not used.** The hooks record and send nothing, continuous mode and the skip list stay off, and the Stop gate allows the turn to end. The workflow stops at its first step and says so. **If you link `.stride` yourself, for example from a git worktree, make it a real folder.**
+- **A skipped step's reason is no longer cut in the middle of a word.** Half a token at the cut could pass the server's redaction. A reason over 200 characters now ends at its last whole word, and is left out when not even one fits, as a failed command already was.
+
+### Changed
+
+- `Stop` runs `stride-hook.sh user-wait-stop` in place of `user-wait-end`. **Codex asks you to trust the hooks again** and does not run the changed ones until you do. An `.agents/` install needs the registration that the installer and the README print.
+- `PreModelRequest` and the other ending events read the claim and their input on every run now, not only while a wait is open.
+- A link in place of the loop state, the claim pointer or the task file is replaced. The hook used to refuse and record nothing (D601).
+- `SECURITY.md` has the rules for every request with the token and says what the hooks do in a project folder made by someone else. The new suite `hooks/test-stride-state.sh` tests them (D601).
+
 ## [1.54.0] - 2026-12-26
 
 **To update from 1.53.1:** update your copy as the README describes, start a new Codex session, and trust the hooks when Codex asks: it does not run the changed ones until you do. With an `.agents/` install, before you start that session, also replace the Stride entries in your `~/.codex/hooks.json` (or the project's `.codex/hooks.json`) with the registration the installer prints.

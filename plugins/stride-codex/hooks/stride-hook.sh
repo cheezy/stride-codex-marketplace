@@ -39,8 +39,8 @@
 #      either. The `heartbeat-post` phase (PostToolUse, every tool) prints one
 #      thing only, and only once after a 409 took the claim away: the fixed
 #      stop-message document, which carries no decision and blocks nothing.
-#      `user-wait` (PermissionRequest, and PreToolUse for a question) and
-#      `user-wait-end` print nothing at all: output there would answer the
+#      `user-wait` (PermissionRequest, and PreToolUse for a question),
+#      `user-wait-end` and `user-wait-stop` (Stop) print nothing at all: output there would answer the
 #      user's own prompt.
 #
 #   2. It never reads `.stride/.last-api-response.json`. See
@@ -85,6 +85,88 @@ PHASE="${1:-}"
 
 [ -n "$PHASE" ] || exit 0
 
+# (D601) A project folder can hold files someone else made, so no write to the
+# plugin's state may follow a link out of it. Every state file in .stride is
+# written through these helpers.
+
+# True while .stride may be used: a real directory, or absent. A link, or
+# anything else of that name, is never used, and nothing is then recorded.
+stride_dir_ok() {
+  [ ! -L "$PROJECT_DIR/.stride" ] || return 1
+  [ ! -e "$PROJECT_DIR/.stride" ] || [ -d "$PROJECT_DIR/.stride" ]
+}
+
+stride_dir_make() {
+  stride_dir_ok && mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null
+}
+
+# Renames the finished temporary file $1 onto the state file $2. A link at $2 is
+# removed first: mv replaces a link to a file, but moves INTO a linked
+# directory. On failure (a directory at $2, say) $1 is removed.
+stride_state_commit() {
+  [ -L "$2" ] && rm -f "$2" 2>/dev/null
+  if [ ! -L "$2" ] && [ ! -d "$2" ] && mv -f "$1" "$2" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$1" 2>/dev/null
+  return 1
+}
+
+# Writes stdin to the state file $1 through a temporary file and a rename.
+stride_state_write() {
+  local _sw_tmp
+  if ! stride_dir_make || ! _sw_tmp=$(mktemp "$PROJECT_DIR/.stride/state.XXXXXX" 2>/dev/null); then
+    cat > /dev/null 2>&1
+    return 1
+  fi
+  if ! cat > "$_sw_tmp" 2>/dev/null; then
+    rm -f "$_sw_tmp" 2>/dev/null
+    return 1
+  fi
+  stride_state_commit "$_sw_tmp" "$1"
+}
+
+# Appends stdin to the state file $1 only while it is a regular file; anything
+# else is replaced, never written through.
+stride_state_append() {
+  if stride_dir_ok && [ -f "$1" ] && [ ! -L "$1" ]; then
+    cat >> "$1" 2>/dev/null
+  else
+    stride_state_write "$1"
+  fi
+}
+
+# Writes $3 to the state file $1 and says so on stderr when it cannot. $2 names
+# the record in that message.
+stride_record() {
+  if [ -L "$PROJECT_DIR/.stride" ]; then
+    printf 'stride-hook: .stride is a symlink; not recording %s\n' "$2" >&2
+  elif [ ! -L "$1" ] && [ -e "$1" ] && [ ! -f "$1" ]; then
+    printf 'stride-hook: the path of %s is not a regular file; not recording it\n' "$2" >&2
+  else
+    printf '%s\n' "$3" | stride_state_write "$1" \
+      || printf 'stride-hook: could not write %s; continuing\n' "$2" >&2
+  fi
+  return 0
+}
+
+# The skills' own commands write files in .stride with a plain > or tee, which
+# would follow a link. So the hook removes the links in it before every Bash
+# command, whatever their names, and those one folder down. Real files stay.
+# attachments is left alone: a download through a link there is refused below.
+# The two snapshot files the skills' capture command writes go the same way.
+stride_agent_links_clear() {
+  local _al
+  for _al in .stride-changed-files.json .stride-changed-files.json.tmp; do
+    [ -L "$PROJECT_DIR/$_al" ] && rm -f "$PROJECT_DIR/$_al" 2>/dev/null
+  done
+  stride_dir_ok && [ -d "$PROJECT_DIR/.stride" ] || return 0
+  find "$PROJECT_DIR/.stride/" -maxdepth 2 \
+    \( -path '*/.stride/attachments' -o -path '*/.stride//attachments' \) -prune \
+    -o -type l -exec rm -f {} + > /dev/null 2>&1 || :
+  return 0
+}
+
 # --- (W3250) Heartbeat-only path, a port of stride W3188 and W3189 ----------
 # hooks.json runs `stride-hook.sh heartbeat` before every tool call and
 # `stride-hook.sh heartbeat-post` after it (matcher "*"), so a working agent
@@ -122,7 +204,7 @@ PHASE="${1:-}"
 # agent run each hook command as its own shell call, and each of those calls
 # fires this heartbeat. See README.md "The heartbeat".
 case "$PHASE" in
-  heartbeat | heartbeat-post | agent-step | agent-step-post | hook-outcome | user-wait | user-wait-end)
+  heartbeat | heartbeat-post | agent-step | agent-step-post | hook-outcome | user-wait | user-wait-end | user-wait-stop)
     PROJECT_DIR="${CODEX_PROJECT_DIR:-${CLAUDE_PROJECT_DIR:-}}"
     if [ -z "$PROJECT_DIR" ]; then
       _walk="$PWD"
@@ -140,6 +222,8 @@ case "$PHASE" in
     [ -n "$PROJECT_DIR" ] || exit 0
     STRIDE_MD="$PROJECT_DIR/.stride.md"
     ENV_CACHE="$PROJECT_DIR/.stride/.heartbeat-claim"
+    # (D601) A .stride that is a link is never used, so nothing is sent.
+    stride_dir_ok || exit 0
     ;;
 esac
 
@@ -148,6 +232,10 @@ esac
 # so the port defines it here, above that block: the step functions read it
 # under `set -u`.
 STRIDE_STEP_REASON_CODES='["decision_matrix_skip","ran_inline","hook_body_empty","subsumed_by_task_spec","folded_into_prior_step","matrix_deviation"]'
+# (D601) At most 200 code points, cut back to the end of the last whole word (a
+# run with no space, tab, CR or LF): half a secret would pass the server's
+# redaction. Empty when the first word is longer than that.
+STRIDE_JQ_WORD_CUT='def word_cut: if length > 200 then (if (.[200:201] | test("^[ \t\r\n]")) then .[0:200] else (.[0:200] | sub("[^ \t\r\n]+$"; "")) end | sub("[ \t\r\n]+$"; "")) else . end;'
 # (W3282) The activity-post state the block below reads and writes, declared
 # for `set -u` for the same reason. STRIDE_ACTIVITY_DOWN is set once a
 # foreground post got no answer, STRIDE_ACTIVITY_SPENT_MS is what one hook
@@ -293,13 +381,23 @@ stride_heartbeat_body() {
   printf '%s}' "$_body"
 }
 
+# (D599) curl's options that keep a request to this computer out of a proxy,
+# for an http address only: the resolvers let http through for this computer
+# alone, and --noproxy would replace the user's own no_proxy list for https.
+# Used unquoted, so that it adds two arguments or none.
+stride_no_proxy() {
+  case "$1" in http://*) printf '%s' '--noproxy localhost,127.0.0.1' ;; esac
+}
+
 # The production API URL and token from .stride_auth.md, and nothing else: no
-# fallback to the tool input, which this path never reads. Each is validated so
-# a CR or LF can never reach a header.
+# fallback to the tool input, whose text a project can shape. Every request
+# this script makes takes them from here (D599), and a caller that gets an
+# empty URL or token sends nothing. Each is validated so a CR or LF can never
+# reach a header.
 stride_heartbeat_auth_url() {
   local _auth="$PROJECT_DIR/.stride_auth.md" _url=""
   [ -f "$_auth" ] || return 0
-  _url=$(grep -E '\*\*API URL:\*\*' "$_auth" 2>/dev/null | grep -oE 'https?://[A-Za-z0-9._:/-]+' | head -n 1)
+  _url=$(grep -E '\*\*API URL:\*\*' "$_auth" 2>/dev/null | grep -oE '`https?://[^`]*|https?://[^`<>)"[:space:]]+' | head -n 1 | tr -d '`')
   _url=${_url%/}
   printf '%s' "$_url" | grep -qE '^https?://[A-Za-z0-9._:-]+(/[A-Za-z0-9._/-]*)?$' || return 0
   # Plain http only to a loopback API: the token rides in every heartbeat, so
@@ -330,15 +428,16 @@ stride_heartbeat_auth_token() {
 stride_heartbeat_log() {
   local _dir="$PROJECT_DIR/.stride" _log _size
   _log="$_dir/heartbeat.log"
-  mkdir -p "$_dir" 2>/dev/null || return 0
+  stride_dir_make || return 0
   if [ -f "$_log" ]; then
     _size=$(wc -c < "$_log" 2>/dev/null | tr -d ' ')
     case "$_size" in
       '' | *[!0-9]*) : ;;
-      *) [ "$_size" -gt 65536 ] && mv -f "$_log" "$_log.1" 2>/dev/null ;;
+      *) [ "$_size" -gt 65536 ] && stride_state_commit "$_log" "$_log.1" ;;
     esac
   fi
-  printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)" "$1" >> "$_log" 2>/dev/null || :
+  printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)" "$1" \
+    | stride_state_append "$_log" || :
 }
 
 # (W3189) True for the 409 codes that mean this agent no longer holds the
@@ -353,13 +452,7 @@ stride_heartbeat_stop_code_notifies() {
 # (W3189) Leaves .stride/.heartbeat-notice holding "tid:cid code", written to a
 # temp file and moved so a reader never sees half a line.
 stride_heartbeat_record_notice() {
-  local _dir="$PROJECT_DIR/.stride" _tmp
-  _tmp=$(mktemp "$_dir/.heartbeat-notice.XXXXXX" 2>/dev/null) || return 0
-  if printf '%s:%s %s\n' "$1" "$2" "$3" > "$_tmp" 2>/dev/null; then
-    mv -f "$_tmp" "$_dir/.heartbeat-notice" 2>/dev/null || rm -f "$_tmp" 2>/dev/null
-  else
-    rm -f "$_tmp" 2>/dev/null
-  fi
+  printf '%s:%s %s\n' "$1" "$2" "$3" | stride_state_write "$PROJECT_DIR/.stride/.heartbeat-notice" || :
   return 0
 }
 
@@ -381,7 +474,9 @@ stride_heartbeat_deliver_notice() {
   local _dir="$PROJECT_DIR/.stride" _notice _taken _line="" _pair _out _tid _rest _cid
   _notice="$_dir/.heartbeat-notice"
   [ -f "$_notice" ] || return 0
+  stride_dir_ok || return 0
   _taken="$_dir/.heartbeat-notice-taken.$$"
+  [ ! -e "$_taken" ] && [ ! -L "$_taken" ] || return 0
   mv "$_notice" "$_taken" 2>/dev/null || return 0
   { IFS= read -r _line < "$_taken"; } 2>/dev/null || :
   rm -f "$_taken" 2>/dev/null
@@ -436,7 +531,7 @@ stride_heartbeat_send() {
   # local user listing processes for as long as the post runs.
   _bodyf=$(umask 077 && mktemp "$_dir/.heartbeat-body.XXXXXX" 2>/dev/null) || { rm -f "$_resp"; return 0; }
   printf '%s' "$_body" > "$_bodyf" 2>/dev/null || { rm -f "$_resp" "$_bodyf"; return 0; }
-  _w=$(printf 'Authorization: Bearer %s\n' "$_tok" | curl -q -sS --globoff --proto '=http,https' \
+  _w=$(printf 'Authorization: Bearer %s\n' "$_tok" | curl -q -sS --globoff $(stride_no_proxy "$_url") --proto '=http,https' \
     --connect-timeout "$_max" --max-time "$_max" -X POST -A "$STRIDE_HEARTBEAT_UA" \
     -H 'Content-Type: application/json' -H @- --data-binary "@$_bodyf" \
     -o "$_resp" -w '%{http_code} %{time_total}' "$_url/api/tasks/$_tid/activity" 2>/dev/null)
@@ -468,7 +563,7 @@ stride_heartbeat_send() {
     404)
       # An older server has no activity route: say so once, not every minute.
       if [ ! -f "$_dir/.heartbeat-404" ]; then
-        : > "$_dir/.heartbeat-404" 2>/dev/null
+        stride_state_write "$_dir/.heartbeat-404" < /dev/null || :
         stride_heartbeat_log "$_who http=404 error=${_err:-not_found} (logged once)"
       fi
       ;;
@@ -479,7 +574,7 @@ stride_heartbeat_send() {
       # PostToolUse heartbeat hands to the agent as its stop message.
       [ "$_notice" != "nonotice" ] && stride_heartbeat_stop_code_notifies "$_err" \
         && stride_heartbeat_record_notice "$_tid" "$_cid" "$_err"
-      printf '%s:%s\n' "$_tid" "$_cid" > "$_dir/.heartbeat-stopped" 2>/dev/null
+      printf '%s:%s\n' "$_tid" "$_cid" | stride_state_write "$_dir/.heartbeat-stopped" || :
       stride_heartbeat_log "$_who http=409 error=${_err:-conflict} stopped"
       ;;
     *)
@@ -560,7 +655,7 @@ stride_session_signal_send() {
   local _dir="$PROJECT_DIR/.stride" _resp _code _rc _err
   command -v curl > /dev/null 2>&1 || { stride_heartbeat_log "signal error=curl_missing"; return 0; }
   _resp=$(umask 077 && mktemp "$_dir/.heartbeat-resp.XXXXXX" 2>/dev/null) || return 0
-  _code=$(printf 'Authorization: Bearer %s\n' "$_tok" | curl -q -sS --globoff --proto '=http,https' \
+  _code=$(printf 'Authorization: Bearer %s\n' "$_tok" | curl -q -sS --globoff $(stride_no_proxy "$_url") --proto '=http,https' \
     --connect-timeout 2 --max-time 2 -X POST -A "$STRIDE_HEARTBEAT_UA" \
     -H 'Content-Type: application/json' -H @- --data-binary "$_body" \
     -o "$_resp" -w '%{http_code}' "$_url/api/agent_sessions/signal" 2>/dev/null)
@@ -597,9 +692,9 @@ stride_session_signal_send() {
 # Fails (1) when it cannot, so the caller sends nothing.
 stride_heartbeat_stamp() {
   local _tmp
-  mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null || return 1
+  stride_dir_make || return 1
   _tmp=$(mktemp "$1.XXXXXX" 2>/dev/null) || return 1
-  if ! printf '%s\n' "$2" > "$_tmp" 2>/dev/null || ! mv -f "$_tmp" "$1" 2>/dev/null; then
+  if ! printf '%s\n' "$2" > "$_tmp" 2>/dev/null || ! stride_state_commit "$_tmp" "$1"; then
     rm -f "$_tmp" 2>/dev/null
     return 1
   fi
@@ -664,14 +759,14 @@ STRIDE_STEP_EVENT_NAMES='["explorer","planner","implementation","reviewer"]'
 # dispatched false whose name is an accepted step, in payload order, at most
 # 19 (with complete started a request holds at most 20). Keys in a fixed order:
 # step, state, reason_code (only one of the six codes), reason (only a string,
-# cut to 200 code points, as the server counts; jq slices a string by code
-# point whatever the locale). jq's escaping is the canon the PowerShell twin
+# cut by word_cut at 200 code points, as the server counts; jq slices a string by
+# code point whatever the locale; left out when no whole word fits). jq's escaping is the canon the PowerShell twin
 # writes by hand. A payload that is not valid UTF-8 is outside the canon: jq
 # replaces its bad bytes with U+FFFD, which the twin need not match.
 stride_step_skipped_events() {
   [ -n "${1:-}" ] && [ -f "$1" ] || return 0
   [ "${HAS_JQ:-false}" = "true" ] || command -v jq > /dev/null 2>&1 || return 0
-  jq -r --argjson names "$STRIDE_STEP_EVENT_NAMES" --argjson codes "$STRIDE_STEP_REASON_CODES" '
+  jq -r --argjson names "$STRIDE_STEP_EVENT_NAMES" --argjson codes "$STRIDE_STEP_REASON_CODES" "$STRIDE_JQ_WORD_CUT"'
     if type == "object" and (.workflow_steps | type) == "array" then
       [ .workflow_steps[]
         | select(type == "object" and .dispatched == false and (.name | type) == "string")
@@ -679,7 +774,9 @@ stride_step_skipped_events() {
         | {step: .name, state: "skipped"}
           + (if (.reason_code | type) == "string" and ((.reason_code as $c | $codes | index([$c])) != null)
              then {reason_code: .reason_code} else {} end)
-          + (if (.reason | type) == "string" then {reason: .reason[0:200]} else {} end)
+          + (if (.reason | type) == "string"
+             then (.reason | word_cut) as $r | (if $r == "" and .reason != "" then {} else {reason: $r} end)
+             else {} end)
       ] | .[0:19] | map(tojson) | join(",")
     else empty end' "$1" 2>/dev/null
   return 0
@@ -692,8 +789,8 @@ stride_step_skipped_events() {
 # the post: a failed post is not retried, as reporting is best effort.
 stride_step_mark() {
   local _dir="$PROJECT_DIR/.stride"
-  mkdir -p "$_dir" 2>/dev/null || return 1
-  ( set -C; : > "$_dir/.step-sent.$1.$2.$3" ) 2>/dev/null
+  stride_dir_make || return 1
+  [ ! -L "$_dir/.step-sent.$1.$2.$3" ] && ( set -C; : > "$_dir/.step-sent.$1.$2.$3" ) 2>/dev/null
 }
 
 # (W3273) Posts one step event request: step $2 (claim or complete) for task $1,
@@ -757,6 +854,7 @@ stride_step_gate() {
   STRIDE_GATE_TID=""
   STRIDE_GATE_CID=""
   [ -f "$STRIDE_MD" ] || return 1
+  stride_dir_ok || return 1
   stride_live_reporting_env_off && return 1
   [ "${STRIDE_ACTIVITY_DOWN:-0}" = "1" ] && return 1
   [ -f "$ENV_CACHE" ] || return 1
@@ -794,14 +892,15 @@ stride_step_gate() {
 # never fires PostToolUse, and its stamp would otherwise stay.
 stride_step_post_claim() {
   local _dir="$PROJECT_DIR/.stride" _m
+  stride_dir_ok || return 0
   case "$1:$2" in *[!0-9:]* | :* | *:) return 0 ;; esac
   # (W3280) And the hook outcome attempt files of any other pair, so a new
   # claim counts its attempts from 1 again. (W3378) And its waiting records.
-  for _m in "$_dir"/.step-sent.* "$_dir"/.agent-step.* "$_dir"/.hook-attempt.* "$_dir"/.user-wait*; do
+  for _m in "$_dir"/.step-sent.* "$_dir"/.agent-step.* "$_dir"/.hook-attempt.* "$_dir"/.user-wait* "$_dir"/.turn-wait.*; do
     [ -e "$_m" ] || [ -L "$_m" ] || continue
     case "$_m" in
       "$_dir/.step-sent.$1.$2."* | "$_dir/.agent-step.$1.$2."* | "$_dir/.hook-attempt.$1.$2."*) : ;;
-      "$_dir/.user-wait.$1.$2."* | "$_dir/.user-wait-on.$1.$2" | "$_dir/.user-wait-lock.$1.$2" | "$_dir/.user-wait-refused.$1.$2") : ;;
+      "$_dir/.user-wait.$1.$2."* | "$_dir/.user-wait-on.$1.$2" | "$_dir/.user-wait-lock.$1.$2" | "$_dir/.user-wait-refused.$1.$2" | "$_dir/.turn-wait.$1.$2."*) : ;;
       *) rm -f "$_m" 2>/dev/null ;;
     esac
   done
@@ -871,7 +970,7 @@ stride_hook_outcome_event() {
   if [ "$_state" = "failed" ]; then
     [ "$_timed" = "true" ] && _ev="$_ev,\"reason_code\":\"timed_out\""
     if [ -n "$_cmd" ] && { [ "${HAS_JQ:-false}" = "true" ] || command -v jq > /dev/null 2>&1; }; then
-      _fc=$(printf '%s' "$_cmd" | jq -Rsc 'if length > 200 then (if (.[200:201] | test("^[ \t\r\n]")) then .[0:200] else (.[0:200] | sub("[^ \t\r\n]+$"; "")) end | sub("[ \t\r\n]+$"; "")) else . end' 2>/dev/null) || _fc=""
+      _fc=$(printf '%s' "$_cmd" | jq -Rsc "$STRIDE_JQ_WORD_CUT word_cut" 2>/dev/null) || _fc=""
     fi
     [ "$_fc" = '""' ] && _fc=""
     [ -n "$_fc" ] && _ev="$_ev,\"failed_command\":$_fc"
@@ -888,7 +987,7 @@ stride_hook_outcome_event() {
 # exist means .stride/ is unusable: no number, so nothing is posted.
 stride_hook_attempt_next() {
   local _dir="$PROJECT_DIR/.stride" _n=1 _f
-  mkdir -p "$_dir" 2>/dev/null || return 1
+  stride_dir_make || return 1
   while [ "$_n" -le 999 ]; do
     _f="$_dir/.hook-attempt.$1.$2.$3.$_n"
     if [ -e "$_f" ] || [ -L "$_f" ]; then
@@ -1006,6 +1105,7 @@ stride_agent_step_main() {
   local _mode="$1" _dir="$PROJECT_DIR/.stride" _out _rest _tid _cid _f _seen
   local _in _type _key _step _stamp _taken _start="" _now _dur="" _mark
   [ -f "$STRIDE_MD" ] || return 0
+  stride_dir_ok || return 0
   stride_live_reporting_env_off && return 0
   [ -f "$ENV_CACHE" ] || return 0
   _out=$(stride_heartbeat_read_cache) || return 0
@@ -1044,7 +1144,8 @@ stride_agent_step_main() {
   fi
   # Take the stamp with a rename, so of two racing posts only one reads it.
   _taken="$_stamp.taken.$$"
-  if [ -f "$_stamp" ] && [ ! -L "$_stamp" ] && mv -f "$_stamp" "$_taken" 2>/dev/null; then
+  if [ -f "$_stamp" ] && [ ! -L "$_stamp" ] && [ ! -e "$_taken" ] && [ ! -L "$_taken" ] \
+     && mv -f "$_stamp" "$_taken" 2>/dev/null; then
     { IFS= read -r _start < "$_taken"; } 2>/dev/null || _start=""
     rm -f "$_taken" 2>/dev/null
   fi
@@ -1242,7 +1343,30 @@ fi
 # Only the event name, whether the tool is request_user_input, the kind of model
 # request and whose it is are taken from the hook input, inside jq. Without jq
 # the path sends nothing. It never prints: output here could answer the prompt.
-# The next four functions are stride's, byte for byte (Group 52 checks it).
+# stride_user_wait_read, _kind, _lock and _sync are stride's, byte for byte
+# (Group 52 checks it).
+
+# (W3407) A turn that ends while the task is claimed is a question too, whatever
+# its text: only the user can start the agent again. hooks.json runs
+# `user-wait-stop` on Stop, which does what `user-wait-end` does and then writes
+#   .user-wait.T.C.turn      <epoch of the Stop> <the Stop gate's counter line>
+# It counts as an open question once it is 15 seconds old, as long as the gate,
+# which runs beside this hook, has refused nothing since and no subagent or
+# command works.
+# The main agent's next model request, Interrupt and SessionEnd delete it.
+#
+# Codex's Stop does not say what still works, so more files keep that:
+#   .turn-wait.T.C.cmd-<tool_use_id>   a shell command that has not ended; see
+#                                      stride_turn_command
+#   .turn-wait.T.C.helper-<agent_id>   that subagent asked the model something
+#                                      and has not stopped since
+#   .turn-wait.T.C.free                when a subagent last stopped; the 15
+#                                      seconds begin again then
+#   .turn-wait.T.C.model               this Codex sends PreModelRequest. Without
+#                                      that event nothing would end the wait, so
+#                                      without this file none starts
+# A subagent that stops after the turn did does not start the main agent again:
+# Codex keeps its result for the next turn, so the wait is the user's.
 
 # The first line of $1, or nothing when it is not a plain file.
 stride_user_wait_read() {
@@ -1251,6 +1375,44 @@ stride_user_wait_read() {
     { IFS= read -r _l < "$1"; } 2>/dev/null || :
   fi
   printf '%s' "${_l%$'\r'}"
+}
+
+# How long a turn must have ended before it counts as a wait, in seconds.
+# STRIDE_TURN_WAIT_SECS can only shorten it, for tests.
+stride_turn_wait_secs() {
+  case "${STRIDE_TURN_WAIT_SECS:-}" in
+    [1-9] | 1[0-5]) printf '%s' "$STRIDE_TURN_WAIT_SECS" ;;
+    *) printf '15' ;;
+  esac
+}
+
+# True when turn record $1 counts: it is old enough, the gate has refused nothing
+# since, and no subagent or command of the claim works. The gate deletes its line when it
+# permits, so no line is no refusal.
+stride_turn_wait_counts() {
+  local _l _at _gate _now _f
+  _l=$(stride_user_wait_read "$1")
+  case "$_l" in [1-9]*' '*) : ;; *) return 1 ;; esac
+  _at=${_l%% *}
+  case "$_at" in *[!0-9]*) return 1 ;; esac
+  [ "${#_at}" -le 12 ] || return 1
+  _now=$(date +%s 2>/dev/null)
+  case "$_now" in '' | *[!0-9]*) return 1 ;; esac
+  [ "$((_now - _at))" -ge "$(stride_turn_wait_secs)" ] || return 1
+  _gate=$(stride_user_wait_read "$PROJECT_DIR/.stride/.stop-gate-blocks")
+  [ -z "$_gate" ] || [ "$_gate" = "${_l#* }" ] || return 1
+  _l=${1##*/.user-wait.}
+  _at=$(stride_user_wait_read "$PROJECT_DIR/.stride/.turn-wait.${_l%turn}free")
+  case "$_at" in
+    '') : ;;
+    [!1-9]* | *[!0-9]* | ?????????????*) return 1 ;;
+    *) [ "$((_now - _at))" -ge "$(stride_turn_wait_secs)" ] || return 1 ;;
+  esac
+  _l="$PROJECT_DIR/.stride/.turn-wait.${_l%turn}"
+  for _f in "$_l"helper-* "$_l"cmd-*; do
+    if [ -e "$_f" ]; then return 1; fi
+  done
+  return 0
 }
 
 # What the open records under prefix $1 add up to: question when any agent asks
@@ -1262,6 +1424,10 @@ stride_user_wait_kind() {
     _a=${_f#"$1"}
     case "$_a" in
       *.*) continue ;;
+      turn)
+        if stride_turn_wait_counts "$_f"; then _want=question; fi
+        continue
+        ;;
       main | sub-*) : ;;
       *) continue ;;
     esac
@@ -1278,7 +1444,7 @@ stride_user_wait_kind() {
 stride_user_wait_lock() {
   local _seen _prev="" _same=0 _i=0
   while [ "$_i" -lt 150 ]; do
-    if ( set -C; printf '%s\n' "$2" > "$1" ) 2>/dev/null; then return 0; fi
+    if [ ! -L "$1" ] && ( set -C; printf '%s\n' "$2" > "$1" ) 2>/dev/null; then return 0; fi
     _seen=$(stride_user_wait_read "$1")
     if [ "$_seen" = "$_prev" ]; then
       _same=$((_same + 1))
@@ -1359,25 +1525,53 @@ stride_user_wait_input() {
   return 0
 }
 
-# $1 is start or end. Never fails.
-stride_user_wait_main() {
-  local _d="$PROJECT_DIR/.stride" _f _any="" _t _c _p _on _in _ev _kind _agent _gone=""
+# A shell command that runs on in the background keeps the turn's wait back.
+# Codex runs PreToolUse before a command and PostToolUse, with the same
+# tool_use_id, only once it is seen to have ended: not when the call returns
+# while the command runs, but at a later poll that finds it over. So the `pre`
+# phase notes each command ($1 is start) and `post` forgets it ($1 is end); an
+# id outside its charset counts as one unknown command. A command that was
+# refused, could not start or ended unseen has no PostToolUse either and counts
+# as running: Codex does not tell them apart.
+#
+# Two kinds are told by the command's own text. A patch applied through the shell
+# is not noted: Codex reports its end as apply_patch, under another id. One with a
+# line that ends in & leaves a program behind when it is over, so it is never
+# forgotten. Never fails, prints nothing.
+stride_turn_command() {
+  local _d="$PROJECT_DIR/.stride" _id
+  stride_dir_ok || return 0
+  _id=$(printf '%s' "$INPUT" | jq -r '
+    .tool_use_id | if type == "string" and test("^[A-Za-z0-9_-]{1,64}\\z") then . else "unknown" end' 2>/dev/null)
   if [ "$1" = "end" ]; then
-    # Nothing open, the usual case: leave before the input or the claim is read.
-    for _f in "$_d"/.user-wait.* "$_d"/.user-wait-on.*; do
-      if [ -e "$_f" ]; then _any=1; break; fi
-    done
-    [ -n "$_any" ] || return 0
+    # The guard has switched file name patterns off.
+    ( set +f; rm -f "$_d"/.turn-wait.*.cmd-"${_id:-unknown}" ) 2>/dev/null
+  elif [[ ! "$COMMAND" =~ ^[[:space:]]*(cd[[:space:]][^\;\&\|]*\&\&[[:space:]]*)?apply_?patch[[:space:]] ]] && stride_step_gate ""; then
+    [[ ! "$COMMAND" =~ [^\&]\&[[:space:]]*($'\n'|$) ]] || _id=left.running
+    stride_heartbeat_stamp "$_d/.turn-wait.$STRIDE_GATE_TID.$STRIDE_GATE_CID.cmd-${_id:-unknown}" 1
+  fi
+  return 0
+}
+
+# $1 is start, end or stop, which is an end that can also start a turn's wait.
+# Never fails.
+stride_user_wait_main() {
+  local _d="$PROJECT_DIR/.stride" _f _t _c _p _on _in _ev _kind _agent _h _gone="" _at="" _gate="" _wait=0
+  if [ "$1" = "stop" ]; then
+    # First of all: the gate runs beside this hook and may refuse at any moment.
+    _gate=$(stride_user_wait_read "$_d/.stop-gate-blocks")
+    _at=$(date +%s 2>/dev/null)
   fi
   if ! stride_step_gate ""; then
     # The claim ended or reporting is off: forget the wait, send nothing.
-    [ "$1" = "end" ] && rm -f "$_d"/.user-wait.* "$_d"/.user-wait-on.* 2>/dev/null
+    [ "$1" != "start" ] && rm -f "$_d"/.user-wait.* "$_d"/.user-wait-on.* "$_d"/.turn-wait.* 2>/dev/null
     return 0
   fi
   _t=$STRIDE_GATE_TID
   _c=$STRIDE_GATE_CID
   _p="$_d/.user-wait.$_t.$_c."
   _on="$_d/.user-wait-on.$_t.$_c"
+  _h="$_d/.turn-wait.$_t.$_c."
   [ "$1" = "start" ] && [ -e "$_d/.user-wait-refused.$_t.$_c" ] && return 0
   [ -t 0 ] && return 0
   _in=$(stride_user_wait_input)
@@ -1392,9 +1586,32 @@ stride_user_wait_main() {
     ( stride_user_wait_sync "$_t" "$_c" 1 ) < /dev/null > /dev/null 2>&1 &
     return 0
   fi
+  # Who works now, for the end of the main agent's turn.
+  case "$_ev:$_agent" in
+    PreModelRequest:main)
+      [ -e "${_h}model" ] || stride_heartbeat_stamp "${_h}model" 1 || :
+      ;;
+    PreModelRequest:sub-*)
+      _f="${_h}helper-${_agent#sub-}"
+      [ -e "$_f" ] || stride_heartbeat_stamp "$_f" 1 || :
+      ;;
+    SubagentStop:sub-*)
+      _f="${_h}helper-${_agent#sub-}"
+      if [ -e "$_f" ]; then
+        # The time first: once the helper file is gone, any worker may count.
+        stride_heartbeat_stamp "${_h}free" "$(date +%s 2>/dev/null)" && rm -f "$_f" 2>/dev/null
+        if [ -e "${_p}turn" ]; then _wait=$(stride_turn_wait_secs); fi
+      fi
+      ;;
+  esac
+  case "$_ev:$_agent" in
+    PreModelRequest:main | Interrupt:main)
+      [ -e "${_p}turn" ] && rm -f "${_p}turn" 2>/dev/null && _gone=1
+      ;;
+  esac
   case "$_ev:$_agent" in
     SessionEnd:*)
-      for _f in "$_p"*; do
+      for _f in "$_p"* "$_h"*; do
         [ -e "$_f" ] && rm -f "$_f" 2>/dev/null && _gone=1
       done
       ;;
@@ -1404,6 +1621,16 @@ stride_user_wait_main() {
       ;;
     *) return 0 ;;
   esac
+  if [ "$1:$_ev:$_agent" = "stop:Stop:main" ] && [ -e "${_h}model" ] && [ ! -e "$_d/.user-wait-refused.$_t.$_c" ]; then
+    # One that counts already is the same wait: it keeps its start.
+    if ! stride_turn_wait_counts "${_p}turn" && stride_heartbeat_stamp "${_p}turn" "$_at $_gate"; then
+      _wait=$(stride_turn_wait_secs)
+    fi
+  fi
+  if [ "$_wait" -gt 0 ]; then
+    # The hook is long gone when this one wakes.
+    ( trap '' HUP; stride_user_wait_sync "$_t" "$_c" "$_wait" ) < /dev/null > /dev/null 2>&1 &
+  fi
   # A record went away, or an earlier end got no answer.
   if [ -n "$_gone" ] || { [ -e "$_on" ] && [ -z "$(stride_user_wait_kind "$_p")" ]; }; then
     ( stride_user_wait_sync "$_t" "$_c" 0 ) < /dev/null > /dev/null 2>&1 &
@@ -1419,6 +1646,10 @@ if [ "$PHASE" = "user-wait" ] && [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
 fi
 if [ "$PHASE" = "user-wait-end" ] && [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
   stride_user_wait_main end
+  exit 0
+fi
+if [ "$PHASE" = "user-wait-stop" ] && [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
+  stride_user_wait_main stop
   exit 0
 fi
 
@@ -1545,14 +1776,14 @@ stride_hook_codex_outcome() {
     _taken=$(umask 077 && mktemp "$_dir/.hook-run.XXXXXX" 2>/dev/null) || return 0
     printf '%s %s %s %s\n' "$_attempt" "$_now" "${STRIDE_ACTIVITY_SPENT_MS:-0}" \
       "${STRIDE_ACTIVITY_DOWN:-0}" > "$_taken" 2>/dev/null
-    mv -f "$_taken" "$_run" 2>/dev/null || rm -f "$_taken"
+    stride_state_commit "$_taken" "$_run"
     return 0
   fi
 
   _now=$(now_ms)
   # Taken by rename, so two end calls never both report one run.
   _taken="$_run.$$"
-  [ -f "$_run" ] && [ ! -L "$_run" ] || return 0
+  [ -f "$_run" ] && [ ! -L "$_run" ] && [ ! -e "$_taken" ] && [ ! -L "$_taken" ] || return 0
   mv "$_run" "$_taken" 2>/dev/null || return 0
   { read -r _attempt _start _spent _down < "$_taken"; } 2>/dev/null || :
   rm -f "$_taken" 2>/dev/null
@@ -1647,7 +1878,9 @@ fi
 
 # (W3262) The heartbeat's claim record, named as the heartbeat block names it,
 # so record_completed_claim and stride_heartbeat_read_cache work on this path.
+# (D601) A .stride that is a link is never read either: below a file, no path exists.
 ENV_CACHE="$PROJECT_DIR/.stride/.heartbeat-claim"
+stride_dir_ok || ENV_CACHE=/dev/null/.stride/.heartbeat-claim
 # (W3331) The step functions gate on it, as the heartbeat phases do.
 STRIDE_MD="$PROJECT_DIR/.stride.md"
 
@@ -1673,29 +1906,22 @@ CLAIM_STATE_FILE="$PROJECT_DIR/.stride/.claim-state.json"
 # never becomes a session of its own. Only the hash is stored. Best-effort and
 # silent: nothing reaches stdout (property 1).
 write_session_key() {
-  local _sid="" _key _file="$PROJECT_DIR/.stride/.session-key" _old="" _tmp
+  local _sid="" _key _file="$PROJECT_DIR/.stride/.session-key" _old=""
   # Only a Stride project: the heartbeat path needs .stride.md anyway, and a
   # shell call in any other repository must not leave a .stride/ behind.
   [ -f "$PROJECT_DIR/.stride.md" ] || return 0
-  # Never write through a symlinked .stride/ or key file (as the loop state).
-  [ -L "$PROJECT_DIR/.stride" ] || [ -L "$_file" ] && return 0
+  stride_dir_ok || return 0
   _sid=$(printf '%s' "$INPUT" | jq -r '.session_id // empty' 2>/dev/null || echo "")
   [ -n "$_sid" ] || _sid="${CODEX_SESSION_ID:-}"
   [ -n "$_sid" ] || _sid="${CLAUDE_SESSION_ID:-}"
   stride_session_id_ok "$_sid" || return 0
   _key=$(stride_sha256_text "$_sid")
   [ "${#_key}" -eq 64 ] || return 0
-  if [ -f "$_file" ]; then
+  if [ -f "$_file" ] && [ ! -L "$_file" ]; then
     { IFS= read -r _old < "$_file"; } 2>/dev/null || :
     [ "$_old" = "$_key" ] && return 0
   fi
-  mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null || return 0
-  _tmp=$(mktemp "$_file.XXXXXX" 2>/dev/null) || return 0
-  if printf '%s\n' "$_key" > "$_tmp" 2>/dev/null; then
-    mv -f "$_tmp" "$_file" 2>/dev/null || rm -f "$_tmp" 2>/dev/null
-  else
-    rm -f "$_tmp" 2>/dev/null
-  fi
+  printf '%s\n' "$_key" | stride_state_write "$_file"
   return 0
 }
 
@@ -1717,6 +1943,11 @@ COMMAND=$(printf '%s' "$INPUT" | jq -r '
 
 # (W3262) Before either phase's guard, so both pre and post refresh the key.
 write_session_key
+[ "$PHASE" = "pre" ] && stride_agent_links_clear
+case "$PHASE" in
+  pre) stride_turn_command start ;;
+  post) stride_turn_command end ;;
+esac
 
 # =========================================================================
 # The `pre` phase — the stdout-preservation guard (W2181)
@@ -2228,6 +2459,8 @@ codex_guard_refuse() {
       ;;
   esac
 
+  # (W3407) A refused command does not run.
+  stride_turn_command end
   _cg_doc=$(jq -nc --arg r "$_cg_msg" '
     {hookSpecificOutput: {
        hookEventName: "PreToolUse",
@@ -2786,53 +3019,12 @@ loop_state_payload_ok() {
   ' > /dev/null 2>&1
 }
 
-# Atomic and never fatal: the temp file is created in the DESTINATION
-# directory so the rename is same-fs, a failure at any point leaves no temp
-# behind, and the function still returns 0.
+# Atomic and never fatal, through stride_record: a failure at any point leaves
+# no temp behind, and the function still returns 0. (D601) A linked .stride and a
+# path that is no regular file are refused, and a link at the path is replaced,
+# never written through.
 write_loop_state() {
-  local _json="$1" _tmp
-  # Refuse a SYMLINKED .stride directory. `mkdir -p` succeeds silently when the
-  # path already exists as a symlink to a directory, after which the temp is
-  # staged — and renamed — inside the link target rather than the directory
-  # this hook meant to write. The blast radius is small (one file, fixed name,
-  # no secret in it), but a hook that runs against arbitrary user checkouts
-  # should not follow a link it did not create.
-  if [ -L "$PROJECT_DIR/.stride" ]; then
-    printf 'stride-hook: .stride is a symlink; not recording\n' >&2
-    return 0
-  fi
-  # `mv` into a DIRECTORY succeeds by relocating the temp inside it, so the
-  # failure branch below would never run: the record would land where no
-  # reader looks and the temp would survive indefinitely. Refuse any
-  # destination that exists and is not a regular file — and refuse a SYMLINK
-  # explicitly, because -f FOLLOWS the link, so a symlinked record would
-  # otherwise pass this gate and be replaced through the link.
-  if [ -L "$LOOP_STATE_FILE" ]; then
-    printf 'stride-hook: loop-state path is a symlink; not recording\n' >&2
-    return 0
-  fi
-  if [ -e "$LOOP_STATE_FILE" ] && [ ! -f "$LOOP_STATE_FILE" ]; then
-    printf 'stride-hook: loop-state path is not a regular file; not recording\n' >&2
-    return 0
-  fi
-  mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null || {
-    printf 'stride-hook: could not create .stride/ for the loop state; continuing\n' >&2
-    return 0
-  }
-  _tmp=$(mktemp "$PROJECT_DIR/.stride/loop-state.XXXXXX" 2>/dev/null) || {
-    printf 'stride-hook: could not stage the loop state; continuing\n' >&2
-    return 0
-  }
-  if printf '%s\n' "$_json" > "$_tmp" 2>/dev/null; then
-    mv -f "$_tmp" "$LOOP_STATE_FILE" 2>/dev/null || {
-      printf 'stride-hook: could not move the loop state into place; continuing\n' >&2
-      rm -f "$_tmp" 2>/dev/null
-    }
-  else
-    printf 'stride-hook: could not write the loop state; continuing\n' >&2
-    rm -f "$_tmp" 2>/dev/null
-  fi
-  return 0
+  stride_record "$LOOP_STATE_FILE" 'the loop state' "$1"
 }
 
 # (W3262, a port of stride W3261) Records the claim record's task:claim pair in
@@ -2842,10 +3034,9 @@ write_loop_state() {
 # heartbeat whose 409 would print the stop message. The next claim writes a
 # new claim id, so the marker stops matching.
 record_completed_claim() {
-  local _out _tid _rest _cid _id _tmp _file="$PROJECT_DIR/.stride/.heartbeat-completed"
+  local _out _tid _rest _cid _id _file="$PROJECT_DIR/.stride/.heartbeat-completed"
   [ -f "$ENV_CACHE" ] || return 0
-  # Never write through a symlinked .stride/ or marker (as the loop state).
-  [ -L "$PROJECT_DIR/.stride" ] || [ -L "$_file" ] && return 0
+  stride_dir_ok || return 0
   _out=$(stride_heartbeat_read_cache) || return 0
   _tid=${_out%%$'\n'*}
   _rest=${_out#*$'\n'}
@@ -2855,17 +3046,12 @@ record_completed_claim() {
   esac
   _id=$(printf '%s' "${1:-}" | jq -r '.data.id // empty | tostring' 2>/dev/null || echo "")
   [ "$_id" = "$_tid" ] || return 0
-  mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null || return 0
-  _tmp=$(mktemp "$_file.XXXXXX" 2>/dev/null) || return 0
-  if printf '%s:%s\n' "$_tid" "$_cid" > "$_tmp" 2>/dev/null; then
-    mv -f "$_tmp" "$_file" 2>/dev/null || rm -f "$_tmp" 2>/dev/null
-  else
-    rm -f "$_tmp" 2>/dev/null
-  fi
+  printf '%s:%s\n' "$_tid" "$_cid" | stride_state_write "$_file"
   # (W3389) After the marker, so a waiting-signal worker still running is
   # stopped by its gate. No end is sent: completing the task ends the wait.
   rm -f "$PROJECT_DIR/.stride/.user-wait.$_tid.$_cid."* \
-    "$PROJECT_DIR/.stride/.user-wait-on.$_tid.$_cid" 2>/dev/null
+    "$PROJECT_DIR/.stride/.user-wait-on.$_tid.$_cid" \
+    "$PROJECT_DIR/.stride/.turn-wait.$_tid.$_cid."* 2>/dev/null
   return 0
 }
 
@@ -2958,40 +3144,9 @@ claim_state_payload_ok() {
 
 # Sibling of write_loop_state, NOT a rename of it — the two records answer
 # opposite questions and the gate must never be able to read one for the
-# other. Same symlink refusals, same atomic staging, same never-fatal
-# contract; only the destination differs.
+# other. Same contract; only the destination differs.
 write_claim_state() {
-  local _json="$1" _tmp
-  if [ -L "$PROJECT_DIR/.stride" ]; then
-    printf 'stride-hook: .stride is a symlink; not recording the claim\n' >&2
-    return 0
-  fi
-  if [ -L "$CLAIM_STATE_FILE" ]; then
-    printf 'stride-hook: claim-state path is a symlink; not recording the claim\n' >&2
-    return 0
-  fi
-  if [ -e "$CLAIM_STATE_FILE" ] && [ ! -f "$CLAIM_STATE_FILE" ]; then
-    printf 'stride-hook: claim-state path is not a regular file; not recording the claim\n' >&2
-    return 0
-  fi
-  mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null || {
-    printf 'stride-hook: could not create .stride/ for the claim state; continuing\n' >&2
-    return 0
-  }
-  _tmp=$(mktemp "$PROJECT_DIR/.stride/claim-state.XXXXXX" 2>/dev/null) || {
-    printf 'stride-hook: could not stage the claim state; continuing\n' >&2
-    return 0
-  }
-  if printf '%s\n' "$_json" > "$_tmp" 2>/dev/null; then
-    mv -f "$_tmp" "$CLAIM_STATE_FILE" 2>/dev/null || {
-      printf 'stride-hook: could not move the claim state into place; continuing\n' >&2
-      rm -f "$_tmp" 2>/dev/null
-    }
-  else
-    printf 'stride-hook: could not write the claim state; continuing\n' >&2
-    rm -f "$_tmp" 2>/dev/null
-  fi
-  return 0
+  stride_record "$CLAIM_STATE_FILE" 'the claim' "$1"
 }
 
 # W3250 (stride W3188). The heartbeat's claim record,
@@ -3002,31 +3157,9 @@ write_claim_state() {
 # single-quotable as is. Same symlink refusals, atomic staging and never-fatal
 # contract as write_claim_state; diagnostics go to stderr only.
 write_heartbeat_claim() {
-  local _tid="$1" _cid="$2" _agent="${3:-}" _file="$PROJECT_DIR/.stride/.heartbeat-claim" _tmp
-  if [ -L "$PROJECT_DIR/.stride" ] || [ -L "$_file" ]; then
-    printf 'stride-hook: .stride or the heartbeat claim path is a symlink; no heartbeat for this claim\n' >&2
-    return 0
-  fi
-  if [ -e "$_file" ] && [ ! -f "$_file" ]; then
-    printf 'stride-hook: the heartbeat claim path is not a regular file; no heartbeat for this claim\n' >&2
-    return 0
-  fi
-  mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null || return 0
-  _tmp=$(mktemp "$PROJECT_DIR/.stride/heartbeat-claim.XXXXXX" 2>/dev/null) || {
-    printf 'stride-hook: could not stage the heartbeat claim; continuing\n' >&2
-    return 0
-  }
-  if { printf "TASK_ID='%s'\nTASK_CLAIM_ID='%s'\n" "$_tid" "$_cid"
-       [ -z "$_agent" ] || printf "AGENT_NAME='%s'\n" "$_agent"; } > "$_tmp" 2>/dev/null; then
-    mv -f "$_tmp" "$_file" 2>/dev/null || {
-      printf 'stride-hook: could not move the heartbeat claim into place; continuing\n' >&2
-      rm -f "$_tmp" 2>/dev/null
-    }
-  else
-    printf 'stride-hook: could not write the heartbeat claim; continuing\n' >&2
-    rm -f "$_tmp" 2>/dev/null
-  fi
-  return 0
+  stride_record "$PROJECT_DIR/.stride/.heartbeat-claim" 'the heartbeat claim' \
+    "$(printf "TASK_ID='%s'\nTASK_CLAIM_ID='%s'\n" "$1" "$2"
+       [ -z "${3:-}" ] || printf "AGENT_NAME='%s'\n" "$3")"
 }
 
 # W2589 (stride's W2248). The claimed task's own record,
@@ -3089,8 +3222,8 @@ task_file_rename() {
   mv -fh "$1" "$2" 2>/dev/null && [ -f "$2" ] && [ ! -L "$2" ]
 }
 
-# Same refusals, staging and never-fatal contract as write_claim_state; only
-# the destination, its name and the rename differ.
+# Same refusals and never-fatal contract as stride_record; the destination, its
+# name and the rename differ.
 write_task_file() {
   local _data="$1" _stem _dest _tmp
   [ -n "$_data" ] || return 0
@@ -3104,15 +3237,12 @@ write_task_file() {
     printf 'stride-hook: .stride is a symlink; not writing the task file\n' >&2
     return 0
   fi
-  if [ -L "$_dest" ]; then
-    printf 'stride-hook: task-file path is a symlink; not writing the task file\n' >&2
-    return 0
-  fi
-  if [ -e "$_dest" ] && [ ! -f "$_dest" ]; then
+  # (D601) A link there is replaced by the rename below, never followed.
+  if [ ! -L "$_dest" ] && [ -e "$_dest" ] && [ ! -f "$_dest" ]; then
     printf 'stride-hook: task-file path is not a regular file; not writing the task file\n' >&2
     return 0
   fi
-  mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null || {
+  stride_dir_make || {
     printf 'stride-hook: could not create .stride/ for the task file; continuing\n' >&2
     return 0
   }
@@ -3226,29 +3356,6 @@ def att_id:
     | if $reason == null then .n += 1 | .total += $size else . end)
 | .out'
 
-# The API URL and the production token, from $PROJECT_DIR/.stride_auth.md
-# ONLY. stride's resolvers fall back to text in the intercepted command, which
-# suits its changed_files upload but not this: the contract joins download
-# paths to the configured API URL and nothing else, so there is no fallback
-# here. The token pattern `**API Token:**` does not match the
-# `**Local API Token:**` line, so a local token is never sent. Both print on
-# stdout so they are only ever captured in $( ); neither value is ever logged.
-resolve_stride_api_url() {
-  local _auth="$PROJECT_DIR/.stride_auth.md" _url=""
-  if [ -f "$_auth" ]; then
-    _url=$(grep -E '\*\*API URL:\*\*' "$_auth" 2>/dev/null | grep -oE 'https?://[A-Za-z0-9._:/-]+' | head -n 1 || true)
-  fi
-  printf '%s' "$_url"
-}
-
-resolve_stride_api_token() {
-  local _auth="$PROJECT_DIR/.stride_auth.md" _tok=""
-  if [ -f "$_auth" ]; then
-    _tok=$(grep -E '\*\*API Token:\*\*' "$_auth" 2>/dev/null | grep -oE '`[^`]+`' | head -n 1 | tr -d '`' || true)
-  fi
-  printf '%s' "$_tok"
-}
-
 # The wall-clock budget. STRIDE_ATTACHMENT_BUDGET_SECONDS may only SHORTEN the
 # 30 s (tests use 0); anything else, including a larger value, is ignored, so
 # no environment can push the download past the PostToolUse timeout.
@@ -3353,23 +3460,18 @@ download_task_attachments() {
     return 0
   fi
 
-  # Plain http is allowed only for a loopback API URL; anything else, no
+  # The URL is empty unless it is https, or http to this computer. No URL, no
   # token, or no curl at all fetches nothing and records transport.
-  _api=$(resolve_stride_api_url)
-  _api="${_api%/}"
-  _tok=$(resolve_stride_api_token)
+  _api=$(stride_heartbeat_auth_url)
+  _tok=$(stride_heartbeat_auth_token)
   case "$_api" in
     https://?*) _proto='=https' ;;
-    http://*)
-      if printf '%s' "$_api" | grep -Eq '^http://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]*)?$'; then
-        _proto='=http'
-      fi
-      ;;
+    http://?*) _proto='=http' ;;
   esac
   [ -n "$_tok" ] || _proto=
   command -v curl > /dev/null 2>&1 || _proto=
   if [ -n "$_proto" ]; then
-    _ua=$(curl --version 2>/dev/null | head -n 1)
+    _ua=$(curl -q --version 2>/dev/null | head -n 1)
   fi
   _ua="${_ua#curl }"; _ua="${_ua%% *}"
   case "$_ua" in '' | *[!0-9.]*) _ua='8' ;; esac
@@ -3411,7 +3513,7 @@ download_task_attachments() {
       if [ -z "$_codef" ]; then
         _code=000; _rc=6
       else
-        printf 'Authorization: Bearer %s\n' "$_tok" | curl -q -s --globoff --proto "$_proto" \
+        printf 'Authorization: Bearer %s\n' "$_tok" | curl -q -s --globoff $(stride_no_proxy "$_api") --proto "$_proto" \
           --max-time "$_left" --max-filesize "$(( _size > 0 ? _size : 1 ))" -A "$_ua" -H @- \
           -w '%{stderr}%{http_code}' -o - "$_api$_path" 2> "$_codef" \
           | head -c "$(( _size + 1 ))" > "$_part" 2>/dev/null

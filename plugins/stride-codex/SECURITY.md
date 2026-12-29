@@ -14,12 +14,32 @@ own code: [`hooks/stride-hook.sh`](hooks/stride-hook.sh),
   hooks execute no `.stride.md` section.
 - **Where your secret lives:** `.stride_auth.md`, a project-local file you
   create and never commit. The hooks read its `API URL` and `API Token` lines
-  and never print or log the token. The heartbeat, the attachment download and
-  the wait script hand it to curl on stdin (`-H @-`), never on a command line.
-  The Stop gate (`hooks/stride-stop-gate.sh`) still passes it as a curl `-H`
-  argument, so it is visible in the process list for the few seconds that
-  bounded call runs.
-- **Where requests go:** only to the API URL in `.stride_auth.md`.
+  and never print or log the token.
+- **Where requests go:** only to the API URL in `.stride_auth.md`, apart from
+  `check-plugin-current.sh`, which reads the published plugin's version without
+  the token.
+
+## Rules for every request with the token
+
+- **The address and the token come from `.stride_auth.md` together.** If either
+  is missing, or holds a character that does not belong in it, nothing is sent.
+- **The address must be `https`.** Plain `http` is accepted only for `localhost`
+  and `127.0.0.1`, spelled exactly so, and such a request does not go through a
+  proxy set in your environment.
+- **The hooks and scripts never put the token in curl's arguments**, which other
+  programs on the computer can read: curl gets it on standard input (`-H @-`).
+- **Your curl settings file is ignored** (`curl -q`), and every request has a
+  time limit.
+- **Redirects are not followed**, so the token cannot be carried elsewhere.
+- **The diff is uploaded by a command, not by a hook.** The `## after_doing`
+  block in `stride-completing-tasks` that uploads it takes the address and the
+  token from its environment. It checks the address by the rule above, and
+  passes the diff in a temporary file only you can read, deleted afterwards. A
+  block you copied from an older version does neither: copy it again.
+- **The curl commands the skills give the agent** keep the token and the body
+  out of curl's arguments too (`-H @<(…)`, `-d @<(…)`), use `-q` and have a time
+  limit. They do not check the address: they send to the one the agent read from
+  `.stride_auth.md`, through a proxy if your environment sets one.
 
 ## The claim heartbeat
 
@@ -117,7 +137,9 @@ skipped steps just before a completion, and `explorer`, `planner` or
   message, items, any prompt and the tool result never reach a shell variable,
   a file or a request. The completion's skipped steps are read from
   `workflow_steps` in `.stride/.outcomes-<stem>.json` (name, `dispatched`,
-  `reason_code` and `reason`, cut to 200 code points).
+  `reason_code` and `reason`). A reason over 200 code points ends at its last
+  whole word within them, and is left out when none fits, since half a secret
+  would pass the server's redaction.
 - **Never sent:** the prompt or message, `tool_use_id`, the command, the agent
   name, hook output, file contents or diffs, and never a hook step.
 - **Local files:** `.stride/.step-sent.*` (empty markers),
@@ -150,9 +172,16 @@ something and when the agent goes on (W3389, a port of stride W3378).
   of a local file's name; it is never sent.
 - **It gives no permission decision.** The `PermissionRequest` hook prints
   nothing and exits 0 whatever happens, so Codex shows its own prompt.
+- **The end of a turn** (W3407) is one of those events: `Stop` can start a wait
+  of the kind `question`. Codex passes the agent's last message in that input;
+  the hook never takes it out, so the wait depends on the event alone.
 - **Local files:** `.stride/.user-wait.<task>.<claim>.<main or sub-agent_id>`
   and `.stride/.user-wait-on.<task>.<claim>` (the word `permission` or
-  `question`), `.stride/.user-wait-lock.*` (a process number) and
+  `question`), `.stride/.user-wait.<task>.<claim>.turn` (the time of the `Stop`
+  and the Stop gate's own counter line, a task's identifier and a number),
+  `.stride/.turn-wait.<task>.<claim>.helper-<agent_id>`, `.cmd-<tool_use_id>`
+  and `.model` (markers; the command itself is never stored)
+  and `.free` (a time), `.stride/.user-wait-lock.*` (a process number) and
   `.stride/.user-wait-refused.*` (a marker). Log lines are tagged
   `step=user_wait` and carry the heartbeat's fixed fields only.
 - **What reaches the model:** nothing beyond the heartbeat's stop message after
@@ -168,3 +197,26 @@ something and when the agent goes on (W3389, a port of stride W3378).
 - **The Stop gate** makes bounded `GET /api/tasks/next` and `GET
   /api/tasks/<id>` calls; the wait script polls `GET /api/tasks/next` or
   `GET /api/tasks/<id>` in continuous mode.
+
+## Project folders made by someone else
+
+The hooks run in every project you open, on every tool call, so the files in a
+project folder are not trusted.
+
+- **No write follows a link.** The hooks and scripts write their state files in
+  `.stride/` to a temporary file and rename it into place, or create them only
+  where nothing exists. A link in the place of one is replaced, or taken as an
+  existing marker, and what it points at is left alone. The Stop gate allows the
+  stop when its count is a link. `heartbeat.log` and the skip list are appended
+  to only while they are regular files.
+- **The agent's own commands** write a few files as the skills say, with a plain
+  `>` or `tee`. Before every shell command the hook removes the links in
+  `.stride/`, whatever their names, and those one folder down, and a link in the
+  place of `.stride-changed-files.json` or its `.tmp`. This needs the
+  `PreToolUse` registration on `Bash`, and `jq`. A download into `.stride/attachments/`
+  through a link is refused instead.
+- **A `.stride` that is a link is not used.** The hooks write, delete and send
+  nothing on the strength of it, and a claim says so on standard error. The
+  workflow stops at its first step and asks you to make it a real folder.
+- **Your `.stride.md` is still yours to read first.** The agent runs its
+  commands, so review it in a project you did not write.

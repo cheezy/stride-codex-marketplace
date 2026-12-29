@@ -244,8 +244,8 @@ if [ -n "$EN_WHY" ]; then
 elif ! jq -n --arg agent_name 'Codex CLI' --slurpfile t "$EN" '{agent_name: $agent_name, task: $t[0]}' > "$BODY"; then
   rm -f "$BODY"; echo 'not submitting: could not build the request body' >&2; false
 else
-  curl -sS -A 'curl/8.7.1' -X POST "$STRIDE_API_URL/api/tasks" \
-    -H "Authorization: Bearer $STRIDE_API_TOKEN" \
+  curl -q -sS --connect-timeout 5 --max-time 60 -A 'curl/8.7.1' -X POST "$STRIDE_API_URL/api/tasks" \
+    -H @<(printf 'Authorization: Bearer %s\n' "$STRIDE_API_TOKEN") \
     -H 'Content-Type: application/json' \
     -d @"$BODY" \
     | tee "$RESP"
@@ -301,8 +301,8 @@ if [ -n "$EN_WHY" ]; then
 elif ! jq -n --slurpfile t "$EN" '{task: $t[0]}' > "$BODY"; then
   rm -f "$BODY"; echo 'not submitting: could not build the request body' >&2; false
 else
-  curl -sS -A 'curl/8.7.1' -X PATCH "$STRIDE_API_URL/api/tasks/$EN_ID" \
-    -H "Authorization: Bearer $STRIDE_API_TOKEN" \
+  curl -q -sS --connect-timeout 5 --max-time 60 -A 'curl/8.7.1' -X PATCH "$STRIDE_API_URL/api/tasks/$EN_ID" \
+    -H @<(printf 'Authorization: Bearer %s\n' "$STRIDE_API_TOKEN") \
     -H 'Content-Type: application/json' \
     -d @"$BODY" \
     | tee "$RESP"

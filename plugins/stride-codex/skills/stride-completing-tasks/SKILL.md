@@ -345,11 +345,12 @@ if [ -z "$ROOT" ] || [ -z "$OC_STEM" ] || [ ! -d "$ROOT/.stride" ] || [ -L "$ROO
 elif [ -L "$CF" ] || { [ -e "$CF" ] && ! CF_JSON=$(jq -sce 'if length == 1 and (.[0] | type) == "array" then .[0] else error end' "$CF" 2>/dev/null); }; then
   echo 'changed-files snapshot is a symlink or not one JSON array: not submitting (re-run the capture, or delete the file to send [])' >&2; false
 else
-( CDPATH= cd -- "$ROOT" && curl -X PATCH "$STRIDE_API_URL/api/tasks/$TASK_ID/complete" \
-  -H "Authorization: Bearer $STRIDE_API_TOKEN" \
+( CDPATH= cd -- "$ROOT" && curl -q -X PATCH "$STRIDE_API_URL/api/tasks/$TASK_ID/complete" \
+  -H @<(printf 'Authorization: Bearer %s\n' "$STRIDE_API_TOKEN") \
   -H 'Content-Type: application/json' \
-  -d "$(jq -n \
-    --argjson cf "$CF_JSON" \
+  --connect-timeout 5 --max-time 60 \
+  -d @<(jq -n \
+    --slurpfile cf <(printf '%s' "$CF_JSON") \
     --slurpfile oc "$OC" \
     --arg agent_name 'Codex CLI' \
     --arg complexity 'small' \
@@ -359,13 +360,15 @@ else
        time_spent_minutes: 45,
        actual_complexity: $complexity,
        actual_files_changed: $files,
-       changed_files: $cf
-     }')" \
+       changed_files: $cf[0]
+     }') \
   | tee "$ROOT/.stride/.last-api-response.json" )
 fi
 ```
 
 Write this task's identifier and numeric id into the block's first two lines, inside the single quotes, only when each is already a plain token, exactly as in Step 8's block. The block changes into that root in a subshell before the curl, so the changed-files read and the `| tee` capture land there too when it runs from a subdirectory, and your shell's own directory is left as it was; a refusal prints one line and exits non-zero. **The root is made absolute before anything is read from it (D411)** — `CDPATH= cd -- "$ROOT" && pwd -P` — so a relative `CODEX_PROJECT_DIR` or `CLAUDE_PROJECT_DIR` names the same directory before and after the `cd`, and the changed-files read and the `| tee` use that root, never `${CLAUDE_PROJECT_DIR:-.}`, so they follow the `cd` even when the two variables differ. **The changed-files snapshot is checked before it is sent (D411):** a missing `.stride-changed-files.json` still sends `changed_files: []`, but a snapshot that is a symlink, or is present and is not exactly one JSON array — an object, an empty file, a truncated write, two documents — stops the block with one line, `changed-files snapshot is a symlink or not one JSON array: not submitting …`, and no curl, where it used to make `jq` fail mid-command and send an empty body, or send the wrong shape. Re-run the capture, or delete the file to send `[]`. `agent_name`, `complexity` and `files` stay on `--arg` because you choose them, not the application; never move a free-text field back onto one, or into the jq filter.
+
+**Keep the token and the body in `@<(…)` (D601).** Other programs on the computer can read a command's arguments. `-H @<(printf …)` and `-d @<(jq …)` give curl a file to read instead, so neither the token nor the diff is one of them. `-q` ignores your curl settings file, and the two time limits stop a call that hangs. Every Stride call you type has this shape. It needs `bash` or `zsh`: another shell reports a syntax error and sends nothing, so run the block with `bash` there.
 
 **A task that needs no review sends no diff (W2996, a port of stride W2993).** Before it reads the snapshot, the block reads `needs_review` from `.stride/.task-<stem>.json`, the claim response this port's hook saved for the task, and only when that file is a regular file whose `identifier` and `id` match the block's two placeholder lines. When the value, with blanks and single quotes stripped from its ends only and case ignored, is `false` or `0`, the block removes `.stride-changed-files.json` and sends `changed_files: []`. An absent task file, an absent or empty flag, or a file that names another task means send, exactly as before: an older server never sends the flag, and the server's own discard rule decides. The flag is never read from task text, and not from a `TASK_NEEDS_REVIEW` variable either, because exported variables do not survive Codex's separate shell turns (the reason `.stride/task-base-ref` exists). The snapshot is deleted after a successful upload, and the upload is the Wrapped-Body `PUT` below: the server no longer persists an inline `changed_files` sent on `/complete` (D36), so this block deletes nothing after the call, and a snapshot the completion sent stays until the next capture replaces or removes it.
 
@@ -415,7 +418,7 @@ changed-files snapshot `.stride-changed-files.json` is a separate project-root
 dotfile — give it its own `.gitignore` entry too.)
 
 The resulting request body has this shape (illustrative — populated values
-match the `--arg` / `--argjson` / `--slurpfile` substitutions above):
+match the `--arg` / `--slurpfile` substitutions above):
 
 ```json
 {
@@ -572,28 +575,29 @@ intermediate commit.
 **Why inline?** When you assemble the completion curl, read the snapshot
 INSIDE the same shell invocation, as the [API Request Format](#api-request-format)
 block does: it checks `$ROOT/.stride-changed-files.json` with `jq` and passes
-it as `--argjson cf "$CF_JSON"`, `[]` when the file is absent. The snapshot was
+it as `--slurpfile cf <(printf '%s' "$CF_JSON")`, `[]` when the file is absent. The snapshot was
 written during the `after_doing` block you
 JUST ran — reading it in an earlier shell turn (before you ran
 `after_doing`) would pick up a stale snapshot from a prior task. Reading it
 from the block's absolute project root guards against the agent's CWD
 being something other than the project root, and the check keeps an empty,
-truncated or non-array snapshot from reaching `--argjson`, where it used to
+truncated or non-array snapshot from reaching `jq`, where it used to
 make `jq` fail mid-command and send an empty body (D411).
 
 A fragment, not a command — the `text` fence is deliberate:
 
 ```text
-curl -X PATCH "$STRIDE_API_URL/api/tasks/$TASK_ID/complete" \
-  -H "Authorization: Bearer $STRIDE_API_TOKEN" \
+curl -q -X PATCH "$STRIDE_API_URL/api/tasks/$TASK_ID/complete" \
+  -H @<(printf 'Authorization: Bearer %s\n' "$STRIDE_API_TOKEN") \
   -H 'Content-Type: application/json' \
-  -d "$(jq -n \
-    --argjson cf "$CF_JSON" \
+  --connect-timeout 5 --max-time 60 \
+  -d @<(jq -n \
+    --slurpfile cf <(printf '%s' "$CF_JSON") \
     --slurpfile oc "$ROOT/.stride/.outcomes-$OC_STEM.json" \
     '$oc[0] + {
-       changed_files: $cf,
+       changed_files: $cf[0],
        actual_complexity: "small"
-     }')"
+     }')
 ```
 
 This fragment shows only where `changed_files` sits. Every free-text field comes from the file you wrote with your file-editing tool, exactly as in [API Request Format](#api-request-format) — send the full block from there, with its root and stem lines, its missing-file, malformed-file and symlink guard and its `| tee`, never this fragment.
@@ -705,19 +709,27 @@ _cf="$ROOT/.stride-changed-files.json"
 _code=''
 if [ -z "$ROOT" ] || [ ! -f "$_cf" ]; then
   :  # no root, or step (1) left no snapshot: nothing to PUT
-elif command -v base64 > /dev/null 2>&1; then
-  _b64=$(base64 < "$_cf" 2>/dev/null | tr -d '\r\n')
-  _code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "$STRIDE_API_URL/api/tasks/$TASK_ID/changed_files" \
-    -H "Authorization: Bearer $STRIDE_API_TOKEN" \
-    -H 'Content-Type: application/json' \
-    -d "{\"changed_files\":{\"encoding\":\"base64\",\"data\":\"$_b64\"}}" \
-    2> /dev/null) || true
-else
-  _code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "$STRIDE_API_URL/api/tasks/$TASK_ID/changed_files" \
-    -H "Authorization: Bearer $STRIDE_API_TOKEN" \
-    -H 'Content-Type: application/json' \
-    -d "{\"changed_files\":$(cat "$_cf")}" \
-    2> /dev/null) || true
+elif ! printf '%s\n' "$STRIDE_API_URL" \
+  | grep -qxE '(https://[A-Za-z0-9._:-]+|http://(localhost|127\.0\.0\.1)(:[0-9]+)?)(/[A-Za-z0-9._/-]*)?'; then
+  :  # the token goes only over https, or to this computer
+elif _body=$(mktemp "${TMPDIR:-/tmp}/stride-upload.XXXXXX" 2> /dev/null); then
+  # (D601) Other programs can read curl's arguments, so the token goes to curl
+  # on standard input and the diff in a file only you can read. -q ignores your
+  # curl settings file, and a server on this computer is asked with no proxy.
+  if command -v base64 > /dev/null 2>&1; then
+    { printf '{"changed_files":{"encoding":"base64","data":"'
+      base64 < "$_cf" 2> /dev/null | tr -d '\r\n'
+      printf '"}}'; } > "$_body"
+  else
+    { printf '{"changed_files":'; cat "$_cf"; printf '}'; } > "$_body"
+  fi
+  _code=$(case "$STRIDE_API_URL" in (http://*) unset http_proxy all_proxy ALL_PROXY ;; esac
+    printf 'Authorization: Bearer %s\n' "$STRIDE_API_TOKEN" \
+    | curl -q -s --globoff --proto '=http,https' --connect-timeout 5 --max-time 30 -o /dev/null -w '%{http_code}' \
+      -X PUT "$STRIDE_API_URL/api/tasks/$TASK_ID/changed_files" \
+      -H @- -H 'Content-Type: application/json' --data-binary "@$_body" \
+      2> /dev/null) || true
+  rm -f "$_body"
 fi
 # (3) (W2996) After a 2xx the server holds the diff, so the local copy is
 # removed; after 000 or any non-2xx it is kept, so the PUT can be retried.
@@ -1057,8 +1069,8 @@ TASK_ID=$(jq -r '.data.id // .data.identifier' "$PAYLOAD_SRC" 2>/dev/null)
 # Write the compact status straight to the canonical file with -o (no stdout to truncate),
 # then parse from disk.
 STATUS_FILE="$ROOT/.stride/.after-goal-status.json"
-curl -s --max-time 10 -o "$STATUS_FILE" \
-  -H "Authorization: Bearer $STRIDE_API_TOKEN" \
+curl -q -s --max-time 10 -o "$STATUS_FILE" \
+  -H @<(printf 'Authorization: Bearer %s\n' "$STRIDE_API_TOKEN") \
   "$STRIDE_API_URL/api/tasks/$TASK_ID/after_goal_status"
 
 if jq -e . "$STATUS_FILE" > /dev/null 2>&1 && [ "$(jq -r '.after_goal_armed // false' "$STATUS_FILE")" = "true" ]; then
@@ -1102,11 +1114,12 @@ DURATION_MS=$((END_TIME - START_TIME))
 5. **POST**: Forward the captured result to flip the parent goal to Done:
 
 ```bash
-curl -X PATCH "$STRIDE_API_URL/api/tasks/$GOAL_ID/after_goal" \
-  -H "Authorization: Bearer $STRIDE_API_TOKEN" \
+curl -q -X PATCH "$STRIDE_API_URL/api/tasks/$GOAL_ID/after_goal" \
+  -H @<(printf 'Authorization: Bearer %s\n' "$STRIDE_API_TOKEN") \
   -H "Content-Type: application/json" \
-  -d "$(jq -n --arg out "$OUTPUT" --argjson ec "$EXIT_CODE" --argjson ms "$DURATION_MS" \
-    '{exit_code: $ec, output: $out, duration_ms: $ms}')"
+  --connect-timeout 5 --max-time 60 \
+  -d @<(jq -n --arg out "$OUTPUT" --argjson ec "$EXIT_CODE" --argjson ms "$DURATION_MS" \
+    '{exit_code: $ec, output: $out, duration_ms: $ms}')
 ```
 
 A `2xx` with `exit_code == 0` transitions the goal to Done. A `2xx` with `exit_code != 0` records the failure on the goal's `after_goal_attempts` audit log and leaves the goal In Progress for the user to investigate. Do NOT silently retry on non-zero exit — surface the failure and let the operator decide.

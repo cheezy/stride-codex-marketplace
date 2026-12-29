@@ -464,7 +464,8 @@ is in, so its live card on `/agents` shows the current step and the time in it
   `jq` inside the command, so it reads `workflow_steps` from
   `.stride/.outcomes-<IDENTIFIER>.json` (else `.outcomes-<id>.json`), the file
   the completing skill merges into the body. A missing or symlinked file sends
-  `complete started` alone.
+  `complete started` alone. A `reason` over 200 characters ends at its last
+  whole word, and is left out when not even one fits.
 - **Hook outcomes.** `after_doing` and `before_review` report each run (W3282).
   Codex's agent runs those commands itself, so the skills call
   `hooks/stride-hook.sh hook-outcome <section> started`, then `finished`, or
@@ -514,10 +515,18 @@ something and when it goes on, so the agent's card on `/agents` shows
   question tool (`PreToolUse` for `request_user_input`), as one of the kind
   `question`. The report goes out a second later, so a request that is settled
   at once is not shown.
+- **When the turn ends** while a task is claimed (`Stop`), as one of the kind
+  `question` too, whatever the agent's last message says, because only you can
+  start it again (W3407). It starts 15 seconds later. If the Stop gate refused
+  the stop or the agent goes on in that time, nothing is sent. While a subagent
+  still works, nothing is sent either; the 15 seconds then begin when the last
+  one stops. Nor is anything sent while a shell command still runs in the
+  background, such as a development server.
 - **When it ends.** When the agent that asked goes on, which is its next model
   request (`PreModelRequest`), whatever you answered; when you stop the turn
   (`Interrupt`); when the turn or that subagent ends (`Stop`, `SubagentStop`);
-  and when the session closes (`SessionEnd`). With several prompts open it ends
+  and when the session closes (`SessionEnd`). The wait after a turn ends when
+  the main agent goes on, or a subagent starts to work again. With several prompts open it ends
   once, when the last is over. A tool call never ends it, since a subagent, or
   another call of the same agent, can finish while a prompt is open.
 - **What is sent.** `POST /api/tasks/<id>/activity` with the heartbeat's
@@ -536,7 +545,8 @@ something and when it goes on, so the agent's card on `/agents` shows
   `live_reporting: off` line in `.stride.md` outside a code fence.
 - **Which Codex.** `PreModelRequest` is in Codex from 0.164.0 on. An older
   version ignores that entry, so there a wait lasts until the turn, the subagent
-  or the session ends, or you stop the turn. After an update Codex asks you to
+  or the session ends, or you stop the turn, and the end of a turn starts none,
+  since nothing would end it. After an update Codex asks you to
   trust the changed hooks again and does not run them until you do.
 
 What it cannot promise. All of this was read in Codex's published source and
@@ -552,8 +562,24 @@ has the details:
 - **A subagent you stop at its prompt** has no event of its own. Its wait lasts
   until that subagent works again, the session closes, the task completes or the
   next claim.
-- **Not seen at all:** a question written as plain text, a question tool that
-  does not wait for you, and a form that an MCP server opens.
+- **Not seen at all:** a question tool that does not wait for you, and a form
+  that an MCP server opens.
+- **A command that counts as running but does not.** Codex tells the hooks that
+  a command is over only when the agent sees it end. A command that you refused
+  or stopped, that could not start, or that ended in the background without the
+  agent looking counts as running, and so does one with a line that ends in `&`. It hides the wait after a turn until the session
+  closes, the task completes or the next claim.
+- **A program that a command leaves behind in another way,** such as with
+  `& disown`, is not seen, so the wait shows while it runs.
+- **An agent that ends its turn with a report** and asks nothing shows as waiting
+  too, as long as it holds a task.
+- **A subagent that fails or that you stop while it works** has no event of its
+  own, so it counts as working. It hides the wait after a turn until it runs
+  again and stops, the session closes, the task completes or the next claim.
+- **A turn that ends in an error** or at a usage limit runs no `Stop`, so it
+  shows no wait.
+- **A turn that something else starts later,** such as an automation of the
+  Codex app, ends the wait when it begins; until then the card shows one.
 - **Two sessions in one project directory** share `.stride/`, so one session
   going on can end the other's wait.
 
@@ -795,7 +821,7 @@ There are two install shapes, and they differ here:
           "hooks": [
             {
               "type": "command",
-              "command": "/absolute/path/to/.agents/hooks/stride-hook.sh user-wait-end",
+              "command": "/absolute/path/to/.agents/hooks/stride-hook.sh user-wait-stop",
               "async": false,
               "timeout": 5
             }

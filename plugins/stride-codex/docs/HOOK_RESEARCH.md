@@ -219,6 +219,7 @@ guess a start.
 |---|---|---|
 | Asks for an approval (a command, a patch, an MCP tool, the network) | `PermissionRequest` | `permission` |
 | Asks a question with `request_user_input` | `PreToolUse` with that `tool_name` | `question` |
+| Ends the main agent's turn while a task is claimed (W3407) | `Stop`, 15 seconds later | `question` |
 
 - `PermissionRequest` runs before the prompt is shown. A hook that prints nothing
   leaves the prompt as it is; printing a decision would answer it, so ours prints
@@ -271,6 +272,52 @@ Codex has no event for the answer itself.
 - `Interrupt` and `SessionEnd` run for the main agent only, and Codex cuts their
   timeout to 3 seconds. A version that does not know an event ignores it.
 
+### The end of a turn (W3407)
+
+Read on 2026-12-29 in the same source at `rust-v0.180.0`; also not measured. A
+turn that ends with a question in plain text runs no event but `Stop`, so `Stop`
+starts a wait, whatever the message says. The hook never reads that message.
+
+- **A refused stop.** The Stop gate and the waiting hook run side by side
+  (`hooks/src/engine/dispatcher.rs`). A refusal continues the same turn
+  (`core/src/session/turn.rs`), so a `PreModelRequest` follows. The hook also
+  compares the gate's counter, for an agent that thinks longer than 15 seconds
+  before that request.
+- **Subagents.** The `Stop` input has no list of the ones still working
+  (`hooks/src/schema.rs`). A `PreModelRequest` with an `agent_id` says that one
+  works and its `SubagentStop` that it is done. A subagent that is interrupted,
+  or whose turn fails, runs no `SubagentStop`, so it counts as working until it
+  runs again and stops, `SessionEnd`, the completion or the next claim.
+- **A subagent that is done does not start its parent.** Its result is queued
+  with `trigger_turn` false (`core/src/agent/control/completion.rs`), so with the
+  turn over the agent waits for the user. An option under development,
+  `wake_on_agent_messages`, would start it; that turn's `PreModelRequest` then
+  ends the wait.
+- **A background command** keeps the wait back. `Stop` does not list one, but
+  the two tool hooks show it: `PreToolUse` runs before each `exec_command`, and
+  `PostToolUse`, with the same `tool_use_id`, not while the process still runs
+  (`post_tool_use_response` in `core/src/tools/context.rs` is then empty). It
+  runs when a later poll of the agent finds the command over
+  (`core/src/tools/handlers/unified_exec/write_stdin.rs`). So a command with a
+  `PreToolUse` and no `PostToolUse` counts as running. A command that was
+  refused, that could not start, that an interrupted turn cut off, or that ended
+  without a poll has no `PostToolUse` either; the hooks cannot tell those apart
+  and send nothing.
+- **Two commands are told by their text.** A patch applied with `exec_command`
+  runs `PreToolUse` as `Bash`, but its `PostToolUse` names `apply_patch` and
+  another `tool_use_id`, so it is not noted. A shell that puts a program in the
+  background with `&` ends while the program runs on, so a command with a line
+  that ends in `&` counts as running until the claim or the session ends. A
+  program left behind in another way is not seen.
+- **Turns that start by themselves.** An active goal goes on as soon as the
+  thread is idle, inside the 15 seconds. An automation of the app or another
+  client can start one later; no hook can foresee it.
+- **Before 0.164.0** nothing would end this wait, since `PreModelRequest` is
+  missing. The hook starts one only after it has seen that event under the claim.
+- **A turn that ends in an error** or at a usage limit skips `Stop`.
+- A hook's background process outlives it: Codex ends the group only when the
+  hook runs into its timeout (`hooks/src/engine/command_runner.rs`).
+
 ### What stays undetected
 
 - **A wait that nobody had to answer**, as above, cannot be told from a real one.
@@ -281,8 +328,11 @@ Codex has no event for the answer itself.
   closes, the task completes or the next claim.
 - **A prompt of a command that runs on in the background** can open while the
   agent goes on, so that agent's next model request ends the wait too early.
-- **Not reported at all:** a question written as plain text, a form that an MCP
-  server opens (elicitation), and the asynchronous question tools.
+- **Not reported at all:** a form that an MCP server opens (elicitation), and the
+  asynchronous question tools.
+- **After a turn** the hooks cannot tell a question from a report, a command
+  that runs from one that was refused or ended unseen, or a subagent that works
+  from one that was interrupted or failed.
 - **Two sessions in one project directory** share the record of the main agent.
 
 ### The hooks file's top-level keys
@@ -307,5 +357,7 @@ claimed task on a test server:
    Never keep the whole input: it holds the command and the prompt.
 3. Do the same for a question in Plan mode and for a prompt of a subagent.
 4. Compare the start and end on the agent's card with what was on the screen.
+5. End a turn with a question in plain text, once with nothing running, once with
+   a subagent at work and once with a background command, and compare again.
 
 Record the Codex version and the date beside the result.

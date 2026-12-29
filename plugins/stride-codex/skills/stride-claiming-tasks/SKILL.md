@@ -378,7 +378,9 @@ POST /api/tasks/claim
    # ...capture results
 
    # Then call claim WITH result
-   curl -X POST /api/tasks/claim -d '{
+   curl -q -X POST "$STRIDE_API_URL/api/tasks/claim" --connect-timeout 5 --max-time 60 \
+     -H @<(printf 'Authorization: Bearer %s\n' "$STRIDE_API_TOKEN") \
+     -H 'Content-Type: application/json' -d '{
      "identifier": "W47",
      "before_doing_result": {...}
    }'
